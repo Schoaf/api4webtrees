@@ -690,9 +690,18 @@ trait JsonBuilders
     /**
      * RELA normalisiert, ohne Ruecksicht auf Gross-/Kleinschreibung: godparent, witness oder other.
      */
+    /**
+     * RELA als Schluessel von webtrees: klein, Leerzeichen und Bindestriche als Unterstrich. Andere Programme schreiben
+     * "Registry officer" oder "Civil-registrar", webtrees kennt registry_officer und civil_registrar.
+     */
+    private static function relaKey(string $rela): string
+    {
+        return (string) preg_replace('/[\s-]+/u', '_', mb_strtolower(trim($rela)));
+    }
+
     private function associateRole(string $rela): string
     {
-        $rela = mb_strtolower(trim($rela));
+        $rela = self::relaKey($rela);
 
         if (in_array($rela, ['godparent', 'godfather', 'godmother', 'pate', 'patin', 'taufpate', 'taufpatin', 'gevatter', 'gevatterin'], true)) {
             return 'godparent';
@@ -715,7 +724,7 @@ trait JsonBuilders
         $element = Registry::elementFactory()->make('INDI:*:_ASSO:RELA');
         $element = $element instanceof RelationIsDescriptor ? $element : new RelationIsDescriptor('');
         $values  = $element->values(Compat::sexArgument($sex)) + $element->values(Compat::sexArgument('U'));
-        $key     = mb_strtolower(trim($rela));
+        $key     = self::relaKey($rela);
 
         return $values[$key] ?? ($role === 'other' ? $rela : $values[$role] ?? $rela);
     }
@@ -1453,8 +1462,12 @@ trait JsonBuilders
         // Fortsetzungszeilen an ihren Wert haengen
         $lines = [];
         foreach (array_slice(explode("\n", $fact->gedcom()), 1) as $line) {
-            if (preg_match('/^(\d) (CONT|CONC)(?: (.*))?$/', $line, $c) === 1 && $lines !== []) {
-                $lines[array_key_last($lines)][2] .= ($c[2] === 'CONT' ? "\n" : '') . ($c[3] ?? '');
+            if (preg_match('/^(\d) (CONT|CONC)(?: (.*))?$/', $line, $c) === 1) {
+                // Eine Fortsetzung direkt unter dem Fakt ("1 NOTE Text" + "2 CONT ...") gehoert zu dessen Wert, der schon
+                // vollstaendig in value steht - keine eigene Angabe
+                if ($lines !== []) {
+                    $lines[array_key_last($lines)][2] .= ($c[2] === 'CONT' ? "\n" : '') . ($c[3] ?? '');
+                }
             } elseif (preg_match('/^(\d) (\S+)(?: (.*))?$/', $line, $m) === 1) {
                 $lines[] = [(int) $m[1], $m[2], $m[3] ?? ''];
             }

@@ -268,6 +268,23 @@ class Paten(unittest.TestCase):
         even = next(f for f in s.get("Individual", "testbaum", xref="I4").json["facts"] if f.get("type") == "Conctest")
         self.assertEqual(["Erste Zeile\nzweite Zeile"], even["notes"])
         self.assertEqual("Conctest", even["typeLabel"])
+        # Notiz an der Person mit Fortsetzung direkt unter der ersten Zeile: der Text steht im Wert, keine Angabe "INDI:NOTE:CONT"
+        a = s.post("Fact", "testbaum", {"gedcom": "1 NOTE Notiz Contdirekt\n2 CONT zweite Zeile"}, xref="I4")
+        self.assertEqual(True, a.json["ok"], a)
+        notiz = next(f for f in s.get("Individual", "testbaum", xref="I4").json["facts"] if f["tag"] == "NOTE" and "Contdirekt" in (f.get("value") or ""))
+        self.assertEqual([], [d for d in notiz["details"] if d["tag"] in ("CONT", "CONC")], notiz["details"])
+
+    def test_rela_anderer_programme(self):
+        """RELA mit Leerzeichen, Bindestrich oder Grossbuchstaben ("CIVIL-REGISTRAR") bekommt die Beschriftung von webtrees."""
+        s = U.sitzung("admin")
+        a = s.post("Fact", "testbaum", {"gedcom": "1 EVEN\n2 TYPE Relatest\n2 _ASSO @I1@\n3 RELA CIVIL-REGISTRAR\n2 _ASSO @I4@\n3 RELA Registry officer"}, xref="I3")
+        self.assertEqual(True, a.json["ok"], a)
+        even = next(f for f in s.get("Individual", "testbaum", xref="I3").json["facts"] if f.get("type") == "Relatest")
+        self.assertEqual(["CIVIL-REGISTRAR", "Registry officer"], [x["rela"] for x in even["associates"]], "der Rohwert bleibt")
+        self.assertEqual(["other", "other"], [x["role"] for x in even["associates"]])
+        self.assertNotEqual("CIVIL-REGISTRAR", even["associates"][0]["label"])
+        self.assertIn(even["associates"][0]["label"], ("Civil registrar", "Standesbeamter (Trauung)", "Standesbeamtin (Trauung)"), even["associates"][0])
+        self.assertEqual(True, s.post("DeleteFact", "testbaum", {"factId": even["id"]}, xref="I3").json["ok"])
 
     def test_gegenrichtung(self):
         wo = U.sitzung("verwalter").get("Individual", "testbaum", xref="I1").json["associatedIn"]
