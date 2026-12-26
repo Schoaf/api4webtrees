@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.47.1 – 2026-12-26
+**Fixes, no new level.**
+Fact details: a continuation line directly under a fact (`1 NOTE text` followed by `2 CONT …`) belongs to the value, which
+already contains it, and no longer comes back as a separate detail labelled `INDI:NOTE:CONT`.
+Associates: a RELA written by other programs with spaces, hyphens or capitals (`Registry officer`, `CIVIL-REGISTRAR`) is
+matched to the webtrees value and gets its translated label and role, as webtrees does for `registry_officer`.
+
 ## 1.47.0 – 2026-12-15
 **Level 66 – shared notes can be written, sources and repositories merged, a record replaced as GEDCOM text.**
 Two routes. `POST Note` creates a shared note or changes its text. `POST Gedcom` replaces the GEDCOM text of a whole
