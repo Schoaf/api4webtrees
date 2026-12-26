@@ -1,6 +1,6 @@
 # Tests
 
-`python3 tests/test_api.py` baut ein frisches webtrees 2.2.6 mit SQLite unter `php -S` auf (nur 127.0.0.1),
+`python3 tests/test_api.py` baut ein frisches webtrees 2.2.7 mit SQLite unter `php -S` auf (nur 127.0.0.1),
 spielt die Testbäume ein, legt je Rolle ein Konto an und prüft das Modul von außen wie eine App.
 
 - **Lecktest:** Die Testdaten tragen Markierungswörter in allem, was eine Rolle nicht sehen darf. Jede Rolle ruft
@@ -9,6 +9,11 @@ spielt die Testbäume ein, legt je Rolle ein Konto an und prüft das Modul von a
 
 Braucht nur `php` (mit intl, pdo_sqlite, pdo_mysql, gd, zip) und Python 3. `WEBTREES_ZIP=…` nimmt eine vorhandene ZIP.
 Läuft in GitHub Actions und vor jedem Release (`build-release.sh`).
+
+**MariaDB statt SQLite:** `tests/mariadb.sh` startet einen eigenen MariaDB-Container (Docker, nur 127.0.0.1, Daten im
+Arbeitsspeicher), lässt dieselbe Testreihe mit `DB=mariadb` laufen und räumt den Container wieder weg. Fehlt dem PHP
+des Rechners `pdo_mysql`, nimmt `PHP_IMAGE=…` ein Image mit PHP, pdo_mysql und python3. Die Tests schreiben ihr SQL
+für SQLite; `tests/umgebung.py` übersetzt die wenigen Abweichungen. Nicht in GitHub Actions, nicht im Release-Lauf.
 
 ## Leistungscheck
 

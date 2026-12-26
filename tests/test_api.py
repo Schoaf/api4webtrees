@@ -1274,10 +1274,12 @@ class StufeDreissig(unittest.TestCase):
         """Faq (Stufe 62): die Eintraege der Seite FAQ in ihrer Reihenfolge, nach Sprache und Freigabe des Moduls."""
         s = U.sitzung("admin")
         baum = umgebung.sql("SELECT gedcom_id FROM wt_gedcom WHERE gedcom_name = 'testbaum'")[0][0]
+        # ein echter anderer Baum: MariaDB prueft den Fremdschluessel auf wt_gedcom, SQLite nicht
+        fremd = umgebung.sql("SELECT gedcom_id FROM wt_gedcom WHERE gedcom_name = 'geheim'")[0][0]
         self.assertEqual({"total": 0, "faqs": []}, s.get("Faq", "testbaum").json)
         nummern = []
         for wo, reihe, kopf, text, sprachen in ((None, 2, "Zweite Frage", "<p>fuer alle Baeume</p>", ""), (baum, 1, "Erste Frage", "<p>nur <b>dieser</b> Baum</p>", ""),
-                                                (baum, 3, "English", "<p>English only</p>", "en-GB,en-US"), (-99, 0, "Fremd", "<p>anderer Baum</p>", "")):
+                                                (baum, 3, "English", "<p>English only</p>", "en-GB,en-US"), (fremd, 0, "Fremd", "<p>anderer Baum</p>", "")):
             umgebung.sql("INSERT INTO wt_block (gedcom_id, block_order, module_name) VALUES (?, ?, 'faq')", wo, reihe)
             nr = umgebung.sql("SELECT MAX(block_id) FROM wt_block")[0][0]
             nummern.append(nr)

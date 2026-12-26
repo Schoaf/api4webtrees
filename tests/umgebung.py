@@ -6,12 +6,15 @@ Einrichtungsassistent per POST, danach die webtrees-Kommandozeile. Dazu Testbaeu
 Umgebungsvariablen:
   PHP             PHP-Programm (Standard: php)
   WEBTREES_ZIP    vorhandene webtrees-ZIP statt Download
-  WEBTREES        Fassung zum Herunterladen (Standard 2.2.6, Pruefsumme siehe PRUEFSUMMEN)
+  WEBTREES        Fassung zum Herunterladen (Standard 2.2.7, Pruefsumme siehe PRUEFSUMMEN)
+  DB              sqlite (Standard) oder mariadb - dann Zugang ueber DB_HOST, DB_PORT, DB_USER, DB_PASS, DB_NAME;
+                  die Datenbank DB_NAME wird bei jedem Lauf geloescht und neu angelegt (siehe tests/mariadb.sh)
 """
 import hashlib
 import http.cookiejar
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -27,10 +30,17 @@ MODUL = os.path.dirname(HIER)
 ARBEIT = os.path.join(HIER, ".work")
 WT = os.path.join(ARBEIT, "webtrees")
 PHP = os.environ.get("PHP", "php")
+DB = os.environ.get("DB", "sqlite")
+DB_ZUGANG = {
+    "host": os.environ.get("DB_HOST", "127.0.0.1"), "port": os.environ.get("DB_PORT", "3306"),
+    "user": os.environ.get("DB_USER", "webtrees"), "pass": os.environ.get("DB_PASS", ""),
+    "name": os.environ.get("DB_NAME", "webtrees_test"),
+}
 
 # Wie nas4webtrees VERSIONS: nur bekannte Fassungen ohne eigene ZIP.
 PRUEFSUMMEN = {
     "2.2.6": "c6b82f0269733b71de1a160a93eb32029e3467674e9bbfe3956d46a8bb04f925",
+    "2.2.7": "dad9eb331760def92c8540147f20d91bed97d6d7c6bdd718d1176b8d346ce24f",
 }
 
 # Konten je Rolle (webtrees: canedit none/access/edit/accept/admin). "admin" legt der Assistent an.
@@ -52,7 +62,7 @@ def _zip():
     eigene = os.environ.get("WEBTREES_ZIP")
     if eigene:
         return eigene
-    fassung = os.environ.get("WEBTREES", "2.2.6")
+    fassung = os.environ.get("WEBTREES", "2.2.7")
     ziel = os.path.join(HIER, ".cache", f"webtrees-{fassung}.zip")
     os.makedirs(os.path.dirname(ziel), exist_ok=True)
     if not os.path.isfile(ziel):
@@ -82,7 +92,38 @@ def wt(*args, pruefen=True):
     return r.stdout
 
 
+# MariaDB ohne Python-Treiber: PHP hat PDO ohnehin (webtrees braucht es). Eingabe und Ausgabe als JSON.
+_SQL_PHP = r"""
+$a = json_decode(stream_get_contents(STDIN), true);
+$pdo = new PDO($a['dsn'], $a['user'], $a['pass'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false]);
+$pdo->exec("SET NAMES utf8mb4");
+$pdo->exec("SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES')");
+$s = $pdo->prepare($a['sql']);
+$s->execute($a['werte']);
+echo json_encode($s->columnCount() > 0 ? $s->fetchAll(PDO::FETCH_NUM) : [], JSON_THROW_ON_ERROR);
+"""
+
+
+def _mariadb(anweisung, werte=(), datenbank=True):
+    dsn = f"mysql:host={DB_ZUGANG['host']};port={DB_ZUGANG['port']};charset=utf8mb4"
+    if datenbank:
+        dsn += f";dbname={DB_ZUGANG['name']}"
+    # Die Tests schreiben SQLite; was MariaDB anders nennt, wird hier uebersetzt (|| ueber PIPES_AS_CONCAT,
+    # der Rueckstrich in Zeichenketten bleibt ueber NO_BACKSLASH_ESCAPES ein gewoehnliches Zeichen).
+    anweisung = re.sub(r"\bINSERT OR REPLACE INTO\b", "REPLACE INTO", anweisung)
+    anweisung = re.sub(r"\bON CONFLICT \([a-z_, ]+\) DO UPDATE SET\b", "ON DUPLICATE KEY UPDATE", anweisung)
+    anweisung = re.sub(r"datetime\('now', '([+-])(\d+) (day|hour)s?'\)",
+                       lambda m: f"(NOW() {m.group(1)} INTERVAL {m.group(2)} {m.group(3).upper()})", anweisung)
+    eingabe = json.dumps({"dsn": dsn, "user": DB_ZUGANG["user"], "pass": DB_ZUGANG["pass"], "sql": anweisung, "werte": list(werte)})
+    r = subprocess.run([PHP, "-r", _SQL_PHP], input=eingabe, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"SQL {anweisung}: {r.stdout.strip()} {r.stderr.strip()}")
+    return [tuple(zeile) for zeile in json.loads(r.stdout)]
+
+
 def sql(anweisung, *werte):
+    if DB == "mariadb":
+        return _mariadb(anweisung, werte)
     con = sqlite3.connect(os.path.join(WT, "data", "webtrees.sqlite"), timeout=30)
     try:
         cur = con.execute(anweisung, werte)
@@ -123,6 +164,13 @@ class Umgebung:
             "dbuser": "", "dbpass": "", "dbname": "webtrees", "wtname": "Admin", "wtuser": "admin",
             "wtpass": PASSWORT, "wtemail": "admin@example.invalid", "step": "6",
         }
+        if DB == "mariadb":
+            _mariadb(f"DROP DATABASE IF EXISTS `{DB_ZUGANG['name']}`", datenbank=False)
+            _mariadb(f"CREATE DATABASE `{DB_ZUGANG['name']}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", datenbank=False)
+            felder.update(dbtype="mysql", dbhost=DB_ZUGANG["host"], dbport=DB_ZUGANG["port"], dbuser=DB_ZUGANG["user"],
+                          dbpass=DB_ZUGANG["pass"], dbname=DB_ZUGANG["name"])
+        elif DB != "sqlite":
+            raise RuntimeError(f"DB={DB}: nur sqlite oder mariadb")
         try:
             urllib.request.urlopen(self.basis + "index.php", urllib.parse.urlencode(felder).encode(), timeout=120).read()
         except urllib.error.HTTPError:
