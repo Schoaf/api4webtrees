@@ -41,6 +41,7 @@
 3 NOTE Onkel des Täuflings
 1 OCCU Bauer
 2 _WITN Hinnerk Meyer
+2 NOTE @N2@
 1 OBJE @M1@
 2 _PRIM Y
 1 OBJE @M2@
@@ -58,6 +59,7 @@
 2 NOTE Pfarramt anschreiben
 2 _UID 11112222333344445555666677778888
 1 FAMS @F1@
+1 NOTE @N2@
 0 @I2@ INDI
 1 NAME Anna /Hinrichs/
 1 SEX F
@@ -68,6 +70,7 @@
 1 WIFE @I2@
 1 _STAT NOT MARRIED
 1 _UID AAAABBBBCCCCDDDDEEEEFFFF00001111
+1 OBJE @M2@
 1 MARR
 2 DATE 1875
 2 PLAC Bienenbüttel
@@ -78,6 +81,7 @@
 1 _TODO Heiratseintrag suchen
 2 _CAT Standesamt
 2 _PRTY 6
+1 NOTE @N2@
 0 @M1@ OBJE
 1 FILE hof.jpg
 2 FORM jpg
@@ -85,6 +89,7 @@
 2 TITL Hof Mohwinkel
 2 _PRIM Y
 1 _UID 1234ABCD1234ABCD1234ABCD1234ABCD
+1 NOTE Blick von der Dorfstraße
 0 @M2@ OBJE
 1 FILE scheune.jpg
 2 FORM jpg
@@ -92,6 +97,7 @@
 2 TITL Scheune
 0 @S1@ SOUR
 1 TITL Kirchenbuch Bienenbüttel
+1 OBJE @M1@
 1 NOTE @N1@
 1 _UID 5555AAAA5555AAAA5555AAAA5555AAAA
 1 DATA
@@ -108,6 +114,8 @@
 1 _UID 6666BBBB6666BBBB6666BBBB6666BBBB
 0 @N1@ NOTE Hofgeschichte
 1 _UID 7777CCCC7777CCCC7777CCCC7777CCCC
+0 @N2@ NOTE Familienüberlieferung
+1 CONT Der Hof kam 1850 an die Familie.
 0 @L1@ _LOC
 1 NAME Bienenbüttel
 2 DATE FROM 1900

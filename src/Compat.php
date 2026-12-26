@@ -58,6 +58,14 @@ final class Compat
     }
 
     /**
+     * Stufe "Verwalter" fuer canShow()/privatizeGedcom().
+     */
+    public static function manager(): int|BackedEnum
+    {
+        return self::level(self::MANAGER);
+    }
+
+    /**
      * Stufe "Mitglied" fuer canShow()/canShowName().
      */
     public static function member(): int|BackedEnum
@@ -146,6 +154,18 @@ final class Compat
         }
 
         return $sex;
+    }
+
+    /**
+     * Geschlecht oder "alle" fuer die Zaehlklasse StatisticsData: 2.2 nimmt den Buchstaben und 'ALL', 2.3 das Enum und null.
+     */
+    public static function sexOrAll(string $sex): string|BackedEnum|null
+    {
+        if ($sex === 'ALL') {
+            return enum_exists(self::SEX) ? null : 'ALL';
+        }
+
+        return self::sexArgument($sex);
     }
 
     /**

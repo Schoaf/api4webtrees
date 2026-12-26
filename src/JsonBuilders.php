@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Api4Webtrees;
 
+use Fisharebest\Webtrees\Age;
 use Fisharebest\Webtrees\Auth;
 use Fisharebest\Webtrees\Date;
 use Fisharebest\Webtrees\Elements\RelationIsDescriptor;
@@ -22,7 +23,12 @@ use Fisharebest\Webtrees\PlaceLocation;
 use Fisharebest\Webtrees\Registry;
 use Fisharebest\Webtrees\Repository;
 use Fisharebest\Webtrees\Source;
+use Fisharebest\Webtrees\Module\ModuleChartInterface;
+use Fisharebest\Webtrees\Module\ModuleInterface;
+use Fisharebest\Webtrees\Module\RelationshipsChartModule;
 use Fisharebest\Webtrees\Services\LinkedRecordService;
+use Fisharebest\Webtrees\Services\ModuleService;
+use Fisharebest\Webtrees\Services\RelationshipService;
 use Fisharebest\Webtrees\Tree;
 use Illuminate\Support\Collection;
 
@@ -120,6 +126,16 @@ trait JsonBuilders
      *
      * @return array<string,mixed>
      */
+    private function primarySurname(Individual $individual): string
+    {
+        $primary = $individual->getAllNames()[$individual->getPrimaryName()] ?? [];
+
+        return str_contains($primary['surname'] ?? '', '@') ? '' : $this->plain($primary['surname'] ?? '');
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
     private function personSummary(Individual $individual, bool $with_counts = false): array
     {
         // Vor- und Nachname getrennt (Nachname samt Namenszusatz wie "de' Medici"): der Desktop-Client zeigt
@@ -127,9 +143,9 @@ trait JsonBuilders
         $names   = $individual->getAllNames();
         $primary = $names[$individual->getPrimaryName()] ?? [];
         $given   = str_contains($primary['givn'] ?? '', '@') ? '' : $this->plain($primary['givn'] ?? '');
-        $surname = str_contains($primary['surname'] ?? '', '@') ? '' : $this->plain($primary['surname'] ?? '');
+        $surname = $this->primarySurname($individual);
 
-        $life = $this->lifespanGedcom($individual);
+        $life = $this->lifespanSource($individual);
 
         $summary = [
             'xref'       => $individual->xref(),
@@ -149,9 +165,11 @@ trait JsonBuilders
             'restricted' => $this->eingeschraenkt($individual),
             'lifespan'   => $this->plain($individual->lifespan()),
             // ab Stufe 44: die Daten hinter lifespan in GEDCOM-Form ("ABT 1865"); birth.date und death.date tragen sie als gedcom
-            'lifespanGedcom' => $life,
-            'birth'      => $this->eventJson($individual->getBirthDate(), $individual->getBirthPlace(), $life['birth'] ?? ''),
-            'death'      => $this->eventJson($individual->getDeathDate(), $individual->getDeathPlace(), $life['death'] ?? ''),
+            'lifespanGedcom' => ['birth' => $life['birth'], 'death' => $life['death']],
+            // ab Stufe 51: birth.tag und death.tag nennen das Ereignis, aus dem das Datum stammt (BIRT, sonst CHR, BAPM;
+            // DEAT, sonst BURI, CREM) - ein Client kann "getauft" statt "geboren" schreiben
+            'birth'      => $this->eventJson($individual->getBirthDate(), $individual->getBirthPlace(), $life['birth'] ?? '', $life['birthTag'], $this->eventCoordinates($individual, Gedcom::BIRTH_EVENTS, $individual->getBirthPlace())),
+            'death'      => $this->eventJson($individual->getDeathDate(), $individual->getDeathPlace(), $life['death'] ?? '', $life['deathTag'], $this->eventCoordinates($individual, Gedcom::DEATH_EVENTS, $individual->getDeathPlace())),
             // ab Stufe 14: Rufname, Taufe, Begraebnis und erster Beruf - fuer Tafeln und Listen, ohne die Person
             // einzeln abzurufen. facts() liefert fuer nicht sichtbare Personen nichts, dann bleibt alles leer.
             'call'       => $individual->canShowName() ? $this->callName($individual, $primary['full'] ?? '') : '',
@@ -233,7 +251,7 @@ trait JsonBuilders
             $fact = $individual->facts([$tag])->first();
 
             if ($fact instanceof Fact) {
-                return $this->eventJson($fact->date(), $fact->place());
+                return $this->eventJson($fact->date(), $fact->place(), '', false, [$fact->latitude(), $fact->longitude()]);
             }
         }
 
@@ -275,7 +293,8 @@ trait JsonBuilders
                     'place'  => $this->placeJson($child_family->getMarriagePlace(), null, null),
                 ];
             }
-            $children[] = $this->personSummary($child, $with_counts) + ['marriages' => $marriages];
+            // Ab Stufe 48: pedigree - das Verhaeltnis des Kindes zu dieser Familie (2 PEDI: BIRTH, ADOPTED, FOSTER ...), null ohne
+            $children[] = $this->personSummary($child, $with_counts) + ['marriages' => $marriages, 'pedigree' => $this->pedigree($child, $family)];
         }
 
         return [
@@ -285,7 +304,7 @@ trait JsonBuilders
             'husband'  => $husband instanceof Individual ? $this->personSummary($husband, $with_counts) : null,
             'wife'     => $wife instanceof Individual ? $this->personSummary($wife, $with_counts) : null,
             'spouse'   => $spouse instanceof Individual ? $this->personSummary($spouse, $with_counts) : null,
-            'marriage' => $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace()),
+            'marriage' => $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace(), '', false, $this->eventCoordinates($family, Gedcom::MARRIAGE_EVENTS, $family->getMarriagePlace())),
             // Nur fuer webtrees-mobile 1.0.0 (siehe maritalStatus()).
             'maritalStatus' => $this->maritalStatus($family),
             'facts'    => $this->factsJson($family),
@@ -332,6 +351,18 @@ trait JsonBuilders
     }
 
     /**
+     * Kindschaftsverhaeltnis (2 PEDI an "1 FAMC @F@") eines Kindes zu einer Familie, gross geschrieben - null, wenn
+     * keines dasteht oder der Benutzer die Verknuepfung nicht sehen darf.
+     */
+    private function pedigree(Individual $child, Family $family): string|null
+    {
+        $link = $child->facts(['FAMC'])->first(static fn (Fact $fact): bool => trim($fact->value(), '@') === $family->xref());
+        $pedi = $link instanceof Fact ? strtoupper(trim($link->attribute('PEDI'))) : '';
+
+        return $pedi === '' ? null : $pedi;
+    }
+
+    /**
      * @return array<string,mixed>
      */
     private function descendantsJson(Individual $individual, int $generations): array
@@ -350,7 +381,7 @@ trait JsonBuilders
                 $families[] = [
                     'xref'     => $family->xref(),
                     'spouse'   => $spouse instanceof Individual ? $this->personSummary($spouse) : null,
-                    'marriage' => $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace()),
+                    'marriage' => $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace(), '', false, $this->eventCoordinates($family, Gedcom::MARRIAGE_EVENTS, $family->getMarriagePlace())),
                     'children' => $children,
                 ];
             }
@@ -385,7 +416,7 @@ trait JsonBuilders
 
             $place = $fact->place();
             $type  = $fact->attribute('TYPE');
-            [$notes, $kinds, $free] = $this->factNotesJson($fact, $tree);
+            [$notes, $kinds, $free, $note_xrefs] = $this->factNotesJson($fact, $tree);
 
             $data[] = [
                 'id'             => $fact->id(),
@@ -415,6 +446,9 @@ trait JsonBuilders
                 'extras'         => $this->gedcomLExtras($fact->gedcom()),
                 'notes'          => $notes,
                 'noteKinds'      => $kinds,
+                // Ab Stufe 61: je Notiz die Kennung des Notiz-Datensatzes, wenn sie am Ereignis als Verweis haengt
+                // (2 NOTE @N1@), sonst null - fuer den Verweis auf GET Note. Gleiche Reihenfolge wie notes.
+                'noteXrefs'      => $note_xrefs,
                 'sources'        => $this->factSources($fact, $tree),
                 'associates'     => $this->factAssociates($fact, $tree),
                 'freeAssociates' => $free,
@@ -426,6 +460,10 @@ trait JsonBuilders
                 // Ab Stufe 45: bei NAME die Teile des Namens, wie sie darunter stehen - fuer jeden Namen, nicht nur den
                 // ersten (Geburts-, Ehe-, Rufname ...). Sonst null. Bis 1.27.0 kamen sie nirgends heraus (Issue #27).
                 'nameParts'      => $tag === 'NAME' ? $this->nameParts($fact) : null,
+                // Ab Stufe 48: Ursache (2 CAUS) und Alter (2 AGE) wie gespeichert, null ohne - zum Bearbeiten; in
+                // details stehen sie weiter so, wie webtrees sie zeigt.
+                'cause'          => $fact->attribute('CAUS') === '' ? null : $fact->attribute('CAUS'),
+                'age'            => $fact->attribute('AGE') === '' ? null : $fact->attribute('AGE'),
             ];
         }
 
@@ -573,7 +611,7 @@ trait JsonBuilders
     {
         if ($this->shortTag($fact->tag()) === 'ASSO') {
             [, $rest] = array_pad(explode("\n", $fact->gedcom(), 2), 2, '');
-            $entry    = $this->associateJson($fact->value(), $rest === '' ? '' : "\n" . $rest, 1, $tree, true);
+            $entry    = $this->associateJson($fact->value(), $rest === '' ? '' : "\n" . $rest, 1, $tree, true, $fact);
 
             return $entry === null ? [] : [$entry];
         }
@@ -581,7 +619,7 @@ trait JsonBuilders
         $data = [];
 
         foreach (GedcomText::subrecords($fact->gedcom(), 2, '_ASSO') as [$value, $sub]) {
-            $entry = $this->associateJson($value, $sub, 2, $tree, false);
+            $entry = $this->associateJson($value, $sub, 2, $tree, false, $fact);
 
             if ($entry !== null) {
                 $data[] = $entry;
@@ -598,7 +636,7 @@ trait JsonBuilders
      *
      * @return array<string,mixed>|null
      */
-    private function associateJson(string $value, string $sub, int $level, Tree $tree, bool $level1): array|null
+    private function associateJson(string $value, string $sub, int $level, Tree $tree, bool $level1, Fact|null $fact = null): array|null
     {
         if (preg_match('/^@([^@]+)@$/', trim($value), $match) !== 1) {
             return null;
@@ -628,7 +666,56 @@ trait JsonBuilders
             'level1'  => $level1,
             'notes'   => $this->notesFromBlock($sub, $sub_level, $tree),
             'sources' => $this->sourcesFromBlock($sub, $sub_level, $tree),
+            // Ab Stufe 52: Alter beim Ereignis und Verwandtschaft zur Person bzw. zu den Ehepartnern - wie webtrees
+            // es neben Paten und Zeugen zeigt ("32 Jahre", "Tante").
+            'age'           => $private || $fact === null ? null : $this->associateAge($individual, $fact),
+            'relationships' => $private || $fact === null ? [] : $this->associateRelationships($individual, $fact),
         ];
+    }
+
+    /** Alter des Beteiligten am Tag des Ereignisses, in der Sprache der Anfrage; null ohne beide Daten oder bei der Person selbst. */
+    private function associateAge(Individual $individual, Fact $fact): string|null
+    {
+        if ($individual === $fact->record() || !$individual->getBirthDate()->isOK() || !$fact->date()->isOK()) {
+            return null;
+        }
+
+        return (string) new Age($individual->getBirthDate(), $fact->date());
+    }
+
+    /**
+     * Verwandtschaft des Beteiligten: bei einer Person zu ihr, bei einer Familie zu beiden Ehepartnern. Wie in webtrees
+     * nur, wenn das Beziehungs-Diagramm fuer den Betrachter freigegeben ist; Ehepartner, die er nicht sehen darf, fehlen.
+     *
+     * @return array<int,array{xref:string,name:string}>
+     */
+    private function associateRelationships(Individual $individual, Fact $fact): array
+    {
+        $record = $fact->record();
+        $to     = $record instanceof Individual ? [$record] : ($record instanceof Family ? $record->spouses()->all() : []);
+        $chart  = Registry::container()->get(ModuleService::class)
+            ->findByComponent(ModuleChartInterface::class, $individual->tree(), Auth::user())
+            ->first(static fn (ModuleInterface $module): bool => $module instanceof RelationshipsChartModule);
+
+        if ($chart === null) {
+            return [];
+        }
+
+        $data = [];
+
+        foreach ($to as $person) {
+            if ($person === $individual || !$person->canShow()) {
+                continue;
+            }
+
+            $name = Registry::container()->get(RelationshipService::class)->getCloseRelationshipName($person, $individual);
+
+            if ($name !== '') {
+                $data[] = ['xref' => $person->xref(), 'name' => trim(html_entity_decode(strip_tags($name), ENT_QUOTES | ENT_HTML5))];
+            }
+        }
+
+        return $data;
     }
 
     private function visibleXref(Individual|null $individual): string|null
@@ -803,6 +890,18 @@ trait JsonBuilders
     {
         $data = [];
 
+        // Ab Stufe 52: Notizen des Medienobjekts (1 NOTE, Text oder gemeinsame Notiz) - webtrees zeigt sie beim Bild.
+        $notes = [];
+
+        foreach ($media->facts(['NOTE']) as $fact) {
+            $note = $fact->target();
+            $text = $note instanceof Note ? ($note->canShow() ? $note->getNote() : '') : $fact->value();
+
+            if (trim($text) !== '') {
+                $notes[] = $text;
+            }
+        }
+
         foreach ($media->mediaFiles() as $media_file) {
             $is_image = $media_file->isImage();
             $thumb    = $is_image ? $media_file->imageUrl(self::PREVIEW_SIZE, self::PREVIEW_SIZE, 'contain') : null;
@@ -822,6 +921,7 @@ trait JsonBuilders
                 // Art (FORM:TYPE, z. B. photo, document) und Format (jpg, pdf) - ab Stufe 23
                 'type'    => $media_file->type() === '' ? null : $media_file->type(),
                 'format'  => $media_file->format() === '' ? null : $media_file->format(),
+                'notes'   => $notes,
             ];
         }
 
@@ -841,35 +941,75 @@ trait JsonBuilders
      */
     private function lifespanGedcom(Individual $individual): array
     {
-        $first = static function (array $tags) use ($individual): string|null {
+        $life = $this->lifespanSource($individual);
+
+        return ['birth' => $life['birth'], 'death' => $life['death']];
+    }
+
+    /**
+     * Wie lifespanGedcom(), dazu ab Stufe 51 birthTag und deathTag: das Ereignis, aus dem das Datum stammt.
+     *
+     * @return array{birth:string|null,death:string|null,birthTag:string|null,deathTag:string|null}
+     */
+    private function lifespanSource(Individual $individual): array
+    {
+        $first = static function (array $tags) use ($individual): array {
             if (!$individual->canShow()) {
-                return null;
+                return [null, null];
             }
 
             foreach ($tags as $tag) {
                 foreach ($individual->facts([$tag], false, null, true) as $fact) {
                     if ($fact->date()->isOK()) {
-                        return $fact->attribute('DATE');
+                        return [$fact->attribute('DATE'), $tag];
                     }
                 }
             }
 
-            return null;
+            return [null, null];
         };
 
-        return ['birth' => $first(['BIRT', 'CHR', 'BAPM']), 'death' => $first(['DEAT', 'BURI', 'CREM'])];
+        [$birth, $birth_tag] = $first(['BIRT', 'CHR', 'BAPM']);
+        [$death, $death_tag] = $first(['DEAT', 'BURI', 'CREM']);
+
+        return ['birth' => $birth, 'death' => $death, 'birthTag' => $birth_tag, 'deathTag' => $death_tag];
     }
 
-    private function eventJson(Date $date, Place $place, string $gedcom = ''): array|null
+    private function eventJson(Date $date, Place $place, string $gedcom = '', string|null|false $tag = false, array $coordinates = [null, null]): array|null
     {
         $date_json  = $this->dateJson($date, $gedcom);
-        $place_json = $this->placeJson($place, null, null);
+        $place_json = $this->placeJson($place, $coordinates[0], $coordinates[1]);
 
         if ($date_json === null && $place_json === null) {
             return null;
         }
 
-        return ['date' => $date_json, 'place' => $place_json];
+        // $tag nur bei Geburt und Tod einer Person (ab Stufe 51): das Ereignis, aus dem das Datum stammt
+        return ['date' => $date_json, 'place' => $place_json] + ($tag === false ? [] : ['tag' => $tag]);
+    }
+
+    /**
+     * Ab Stufe 61: die Koordinaten, die am Ereignis selbst stehen (3 MAP unter 2 PLAC) - vom ersten der Ereignisse $tags,
+     * das diesen Ort nennt und Koordinaten hat. So rechnet auch die Karte der Vorfahren im Kern: erst das Ereignis, dann
+     * die geografischen Daten von webtrees (das Zweite uebernimmt placeJson()).
+     *
+     * @param array<string> $tags
+     *
+     * @return array{0:float|null,1:float|null}
+     */
+    private function eventCoordinates(GedcomRecord $record, array $tags, Place $place): array
+    {
+        if ($place->gedcomName() === '') {
+            return [null, null];
+        }
+
+        foreach ($record->facts($tags) as $fact) {
+            if ($fact->place()->gedcomName() === $place->gedcomName() && $fact->latitude() !== null && $fact->longitude() !== null) {
+                return [$fact->latitude(), $fact->longitude()];
+            }
+        }
+
+        return [null, null];
     }
 
     private const CALENDAR_NAMES = [
@@ -983,6 +1123,7 @@ trait JsonBuilders
     {
         $notes = [];
         $kinds = [];
+        $xrefs = [];
         $free  = [];
 
         foreach (['_GODP' => 'godparent', '_WITN' => 'witness'] as $tag => $role) {
@@ -992,14 +1133,15 @@ trait JsonBuilders
             }
         }
 
-        foreach ($this->notesFromBlock($fact->gedcom(), 2, $tree) as $text) {
+        foreach ($this->notesWithXrefs($fact->gedcom(), 2, $tree) as [$text, $xref]) {
             $entries = $this->freeAssociates($text);
             $notes[] = $text;
+            $xrefs[] = $xref;
             $kinds[] = $entries === null ? 'note' : 'associates';
             $free    = [...$free, ...$entries ?? []];
         }
 
-        return [$notes, $kinds, $free];
+        return [$notes, $kinds, $free, $xrefs];
     }
 
     /**
@@ -1010,18 +1152,31 @@ trait JsonBuilders
      */
     private function notesFromBlock(string $block, int $level, Tree $tree): array
     {
+        return array_map(static fn (array $note): string => $note[0], $this->notesWithXrefs($block, $level, $tree));
+    }
+
+    /**
+     * Wie notesFromBlock(), je Notiz mit der Kennung des Notiz-Datensatzes (null bei einer Notiz als Text).
+     *
+     * @return array<int,array{0:string,1:string|null}>
+     */
+    private function notesWithXrefs(string $block, int $level, Tree $tree): array
+    {
         $notes = [];
 
         foreach (GedcomText::subrecords($block, $level, 'NOTE') as [$value, $sub]) {
+            $xref = null;
+
             if (preg_match('/^@([^@]+)@$/', trim($value), $match) === 1) {
                 $note = Registry::noteFactory()->make($match[1], $tree);
                 $text = $note instanceof Note && $note->canShow() ? $note->getNote() : '';
+                $xref = $match[1];
             } else {
                 $text = GedcomText::withContinuations($value, $sub, $level);
             }
 
             if (trim($text) !== '') {
-                $notes[] = $text;
+                $notes[] = [$text, $xref];
             }
         }
 
@@ -1086,7 +1241,8 @@ trait JsonBuilders
     private function sourceSummary(Source $source): array
     {
         $attr = static fn (string $tag): string => GedcomText::firstValue($source->gedcom(), 1, $tag);
-        $repo = $this->sourceRepositories($source)[0] ?? null;
+        $repos = $this->sourceRepositories($source);
+        $repo  = $repos[0] ?? null;
 
         return [
             'xref'         => $source->xref(),
@@ -1096,6 +1252,8 @@ trait JsonBuilders
             'abbreviation' => $attr('ABBR'),
             'repository'   => $repo['name'] ?? '',
             'callNumber'   => $repo['callNumber'] ?? '',
+            // Ab Stufe 55: alle Archive der Quelle (repository und callNumber nennen nur das erste)
+            'repositories' => $repos,
             'canEdit'      => $source->canEdit(),
             'url'          => $source->url(),
         ];
@@ -1201,6 +1359,20 @@ trait JsonBuilders
 
         $notes = $this->notesFromBlock($sub, $sub_level, $tree);
 
+        // Ab Stufe 52: das Ereignis, zu dem die Fundstelle gehoert (3 EVEN, 4 ROLE) - webtrees zeigt "Ereignis: Kindstaufe".
+        $even  = $first('EVEN');
+        $event = null;
+
+        if ($even !== null && trim($even[0]) !== '') {
+            $plain = static fn (string $html): string => trim(html_entity_decode(strip_tags($html), ENT_QUOTES | ENT_HTML5));
+            $role  = trim(GedcomText::subrecords($even[1], $sub_level + 1, 'ROLE')[0][0] ?? '');
+            $event = [
+                'tag'   => trim($even[0]),
+                'label' => $plain(Registry::elementFactory()->make('INDI:SOUR:EVEN')->value(trim($even[0]), $tree)),
+                'role'  => $role === '' ? null : $plain(Registry::elementFactory()->make('INDI:SOUR:EVEN:ROLE')->value($role, $tree)),
+            ];
+        }
+
         $media = [];
         foreach (GedcomText::subrecords($sub, $sub_level, 'OBJE') as [$obje]) {
             if (preg_match('/^@([^@]+)@$/', trim($obje), $obje_match) === 1) {
@@ -1220,6 +1392,7 @@ trait JsonBuilders
             'text'    => implode("\n\n", $texts),
             'notes'   => $notes,
             'media'   => $media,
+            'event'   => $event,
         ];
     }
 
@@ -1259,7 +1432,16 @@ trait JsonBuilders
      */
     private function recordName(GedcomRecord $record): string
     {
-        $text = $this->plain($record->fullName());
+        // Manche Programme (Heredis) schreiben "1 NAME Benoit Joseph/PRUVOST/" ohne Leerzeichen vor dem Familiennamen;
+        // webtrees entfernt nur die Schraegstriche und zeigt "Benoit JosephPRUVOST". Hier kommt das fehlende Leerzeichen
+        // in die Ausgabe (auch im Namen der Familie), die Daten bleiben, wie sie sind. Nicht bei Schriften, die ohne
+        // Leerzeichen zwischen den Namensteilen auskommen (Chinesisch, Japanisch, Koreanisch).
+        $html = (string) preg_replace(
+            '/(?<=[^\s>(])(?<![\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}])(<span class="SURN">)(?![\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}])/u',
+            ' $1',
+            $record->fullName()
+        );
+        $text = $this->plain($html);
 
         if (!$record instanceof Individual || !$record->canShowName() || $record->getPrimaryName() !== 0) {
             return $text;

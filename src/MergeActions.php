@@ -9,6 +9,7 @@ use Fisharebest\Webtrees\Contracts\UserInterface;
 use Fisharebest\Webtrees\DB;
 use Fisharebest\Webtrees\Fact;
 use Fisharebest\Webtrees\Family;
+use Fisharebest\Webtrees\GedcomRecord;
 use Fisharebest\Webtrees\Individual;
 use Fisharebest\Webtrees\Registry;
 use Fisharebest\Webtrees\Services\GedcomImportService;
@@ -20,6 +21,7 @@ use Psr\Http\Message\ServerRequestInterface;
 
 use function array_diff;
 use function array_filter;
+use function array_keys;
 use function array_map;
 use function array_reverse;
 use function array_slice;
@@ -27,6 +29,7 @@ use function array_values;
 use function bin2hex;
 use function count;
 use function date;
+use function explode;
 use function implode;
 use function in_array;
 use function is_array;
@@ -39,12 +42,13 @@ use function preg_replace;
 use function random_bytes;
 use function response;
 use function str_contains;
+use function str_ends_with;
 use function str_replace;
 use function time;
 use function trim;
 
 /**
- * Personen zusammenfuehren (ab Stufe 29) - mit Vorschau und Rueckgaengig.
+ * Personen zusammenfuehren (ab Stufe 29) - mit Vorschau und Rueckgaengig. Ab Stufe 66 auch Quellen und Archive.
  *
  * Zwei Personen werden zu einer: die zweite verschwindet, alles, was auf sie zeigte (Familien, Quellen, Notizen,
  * Medien, Paten-Verweise), zeigt danach auf die erste - so, wie es webtrees in der Verwaltung tut. Welche Fakten
@@ -67,10 +71,15 @@ trait MergeActions
     /** Verknuepfungen bleiben beim Zusammenfuehren immer und sind nicht waehlbar (anders als SKIP_FACTS und GedcomText::LINK_TAGS). */
     private const array MERGE_LINK_TAGS = ['FAMC', 'FAMS', 'OBJE'];
 
+    /** Ab Stufe 66 auch Quellen und Archive (zwei Datensaetze gleicher Art) - der Kern fuehrt jede Art gleich zusammen. */
+    private const array MERGE_TYPES = ['INDI', 'SOUR', 'REPO'];
+
     /**
      * POST Merge/{tree}: Rumpf { xref1, xref2, keep1?, keep2?, preview? }. xref1 bleibt, xref2 geht in ihr auf.
      * Vorschau: beide Personen, ihre Fakten mit Vorschlag (keep), was auf xref2 zeigt, moegliche weitere Paare
      * (Eltern, Partner, Kinder gleichen Namens). Ohne preview wird zusammengefuehrt und der Vorgang gemerkt (mergeId).
+     * Ab Stufe 66 auch zwei Quellen oder zwei Archive: type, record1 und record2 ({xref, type, name}) in jeder Antwort
+     * der Vorschau; person1, person2 und Vorschlaege fuer weitere Paare gibt es nur bei Personen.
      */
     public function postMergeAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -92,12 +101,24 @@ trait MergeActions
             return $this->error(400, 'same-record');
         }
 
-        $person1 = Registry::individualFactory()->make($xref1, $tree);
-        $person2 = Registry::individualFactory()->make($xref2, $tree);
+        $person1 = Registry::gedcomRecordFactory()->make($xref1, $tree);
+        $person2 = Registry::gedcomRecordFactory()->make($xref2, $tree);
 
         if ($person1 === null || $person2 === null) {
             return $this->error(404, 'not-found');
         }
+
+        // Bis Stufe 65 nur Personen: eine andere Art war dort "not-found" - das bleibt fuer alles, was nicht zusammenfuehrbar ist.
+        if (!in_array($person1->tag(), self::MERGE_TYPES, true) || !in_array($person2->tag(), self::MERGE_TYPES, true)) {
+            return $this->error(404, 'not-found');
+        }
+
+        if ($person1->tag() !== $person2->tag()) {
+            return $this->error(400, 'different-types');
+        }
+
+        $type    = $person1->tag();
+        $summary = fn (GedcomRecord $record): array => ['xref' => $record->xref(), 'type' => $record->tag(), 'name' => $this->recordName($record)];
 
         if ($person1->isPendingDeletion() || $person2->isPendingDeletion()) {
             return $this->error(409, 'pending-deletion');
@@ -118,12 +139,17 @@ trait MergeActions
             return response([
                 'ok'          => true,
                 'preview'     => true,
+                'type'        => $type,
+                'record1'     => $summary($person1),
+                'record2'     => $summary($person2),
+            ] + ($person1 instanceof Individual && $person2 instanceof Individual ? [
                 'person1'     => $this->personSummary($person1),
                 'person2'     => $this->personSummary($person2),
+            ] : []) + [
                 'facts1'      => $facts1,
                 'facts2'      => $facts2,
                 'links'       => $links,
-                'suggestions' => $this->mergeSuggestions($person1, $person2),
+                'suggestions' => $person1 instanceof Individual && $person2 instanceof Individual ? $this->mergeSuggestions($person1, $person2) : [],
             ]);
         }
 
@@ -148,6 +174,7 @@ trait MergeActions
 
         $entry = [
             'id'          => bin2hex(random_bytes(8)),
+            'type'        => $type,
             'time'        => time(),
             'user'        => Auth::user()->realName(),
             'xref'        => $xref1,
@@ -167,6 +194,7 @@ trait MergeActions
         return response([
             'ok'      => true,
             'preview' => false,
+            'type'    => $type,
             'xref'    => $xref1,
             'removed' => $xref2,
             'mergeId' => $entry['id'],
@@ -178,7 +206,7 @@ trait MergeActions
     /**
      * 1. Schritt: Alles, was auf die zweite Person zeigt, auf die erste umhaengen - doppelte Verweise fallen weg.
      */
-    private function relinkRecords(Individual $person2, string $xref1): void
+    private function relinkRecords(GedcomRecord $person2, string $xref1): void
     {
         $xref2   = $person2->xref();
         $service = Registry::container()->get(LinkedRecordService::class);
@@ -227,9 +255,9 @@ trait MergeActions
      * @param list<string> $keep1 Fakt-IDs der ersten Person, die bleiben
      * @param list<string> $keep2 Fakt-IDs der zweiten Person, die dazukommen
      */
-    private function mergedGedcom(Individual $person1, Individual $person2, array $keep1, array $keep2): string
+    private function mergedGedcom(GedcomRecord $person1, GedcomRecord $person2, array $keep1, array $keep2): string
     {
-        $gedcom = '0 @' . $person1->xref() . '@ INDI';
+        $gedcom = '0 @' . $person1->xref() . '@ ' . $person1->tag();
 
         foreach ([[$person1, $keep1], [$person2, $keep2]] as [$person, $keep]) {
             foreach ($person->facts([], false, Compat::hidden(), true) as $fact) {
@@ -395,6 +423,8 @@ trait MergeActions
 
         $merges = array_map(static fn (array $e): array => [
             'id'          => $e['id'],
+            // Ab Stufe 66: die Art der Datensaetze; aeltere Eintraege sind Personen
+            'type'        => $e['type'] ?? 'INDI',
             'time'        => date('c', (int) $e['time']),
             'user'        => $e['user'],
             'xref'        => $e['xref'],
@@ -414,7 +444,7 @@ trait MergeActions
      *
      * @return array{0:list<array<string,mixed>>,1:list<array<string,mixed>>}
      */
-    private function mergeFactLists(Individual $person1, Individual $person2): array
+    private function mergeFactLists(GedcomRecord $person1, GedcomRecord $person2): array
     {
         $texts1 = [];
         $texts2 = [];
@@ -429,7 +459,14 @@ trait MergeActions
             $tags2[]  = $this->shortTag($fact->tag());
         }
 
-        $list = function (Individual $person, array $other_texts, array $other_tags, bool $first): array {
+        // Ab Stufe 66, Quelle und Archiv: was webtrees je Datensatz nur einmal kennt (Titel, Autor, Name, Anschrift ...
+        // - "0:1" in der Elementdefinition des Kerns), wird von der zweiten nicht vorgeschlagen, wenn die erste es hat.
+        $single = $person1 instanceof Individual ? [] : array_keys(array_filter(
+            Registry::elementFactory()->make($person1->tag())->subtags(),
+            static fn (string $cardinality): bool => str_ends_with($cardinality, ':1')
+        ));
+
+        $list = function (GedcomRecord $person, array $other_texts, array $other_tags, bool $first) use ($single): array {
             $out = [];
             foreach ($person->facts([], false, Compat::hidden(), true) as $fact) {
                 $tag = $this->shortTag($fact->tag());
@@ -452,7 +489,8 @@ trait MergeActions
                     'text'  => $this->mergeFactText($fact),
                     'same'  => $same,
                     'link'  => $link,
-                    'keep'  => $link || !$flag && !$contained && ($first || !$exact),
+                    'keep'  => $link || !$flag && !$contained && ($first || !$exact)
+                        && ($first || !in_array($tag, $single, true) || !in_array($tag, $other_tags, true)),
                 ];
             }
 
@@ -493,6 +531,10 @@ trait MergeActions
 
             return $target === null ? $fact->value() : $this->recordName($target);
         }
+        // Das Archiv an einer Quelle (1 REPO @R1@): der Name statt der Kennung, dazu die Signatur
+        if ($tag === 'REPO' && $fact->target() !== null) {
+            return implode(' · ', array_filter([$this->recordName($fact->target()), $fact->attribute('CALN')], static fn (string $t): bool => $t !== ''));
+        }
         $parts = [];
         $value  = $tag === 'NAME' ? trim(str_replace('/', '', $fact->value())) : $this->factValue($fact, $fact->record()->tree());
         if ($value !== '') {
@@ -515,7 +557,7 @@ trait MergeActions
      *
      * @return list<array{xref:string,type:string,name:string}>
      */
-    private function mergeLinks(Individual $person2, Individual $person1): array
+    private function mergeLinks(GedcomRecord $person2, GedcomRecord $person1): array
     {
         $out     = [];
         $service = Registry::container()->get(LinkedRecordService::class);

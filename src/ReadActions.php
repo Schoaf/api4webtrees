@@ -9,6 +9,8 @@ use Fisharebest\ExtCalendar\GregorianCalendar;
 use Fisharebest\Webtrees\Auth;
 use Fisharebest\Webtrees\Contracts\UserInterface;
 use Fisharebest\Webtrees\DB;
+use Fisharebest\Webtrees\Elements\AbstractXrefElement;
+use Fisharebest\Webtrees\Elements\UnknownElement;
 use Fisharebest\Webtrees\Fact;
 use Fisharebest\Webtrees\Family;
 use Fisharebest\Webtrees\Http\Exceptions\HttpServiceUnavailableException;
@@ -17,20 +19,25 @@ use Fisharebest\Webtrees\Individual;
 use Fisharebest\Webtrees\Media;
 use Fisharebest\Webtrees\Module\ModuleChartInterface;
 use Fisharebest\Webtrees\Module\RelationshipsChartModule;
+use Fisharebest\Webtrees\Module\StatisticsChartModule;
 use Fisharebest\Webtrees\Note;
 use Fisharebest\Webtrees\Place;
 use Fisharebest\Webtrees\Module\ModuleInterface;
 use Fisharebest\Webtrees\Registry;
 use Fisharebest\Webtrees\Repository;
+use Fisharebest\Webtrees\Gedcom;
 use Fisharebest\Webtrees\GedcomRecord;
 use Fisharebest\Webtrees\Source;
+use Fisharebest\Webtrees\StatisticsData;
 use Fisharebest\Webtrees\Services\CalendarService;
+use Fisharebest\Webtrees\Services\IndividualFactsService;
 use Fisharebest\Webtrees\Services\LinkedRecordService;
 use Fisharebest\Webtrees\Services\ModuleService;
 use Fisharebest\Webtrees\Services\PendingChangesService;
 use Fisharebest\Webtrees\Services\RelationshipService;
 use Fisharebest\Webtrees\Services\SearchService;
 use Fisharebest\Webtrees\Services\TreeService;
+use Fisharebest\Webtrees\Services\UserService;
 use Fisharebest\Webtrees\Session;
 use Fisharebest\Webtrees\Site;
 use Fisharebest\Webtrees\Tree;
@@ -49,10 +56,14 @@ use Intervention\Image\ImageManager;
 use RuntimeException;
 use Throwable;
 
+use function abs;
+use function addcslashes;
 use function array_filter;
 use function array_flip;
 use function array_keys;
 use function array_map;
+use function array_shift;
+use function array_slice;
 use function array_unique;
 use function array_values;
 use function class_exists;
@@ -89,16 +100,21 @@ use function min;
 use function ob_get_clean;
 use function ob_start;
 use function preg_match;
+use function preg_match_all;
 use function preg_quote;
+use function preg_replace;
 use function preg_split;
 use function response;
 use function rewind;
+use function round;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
+use function strtoupper;
 use function trim;
 use function usort;
 
+use const PREG_SET_ORDER;
 use const PREG_SPLIT_NO_EMPTY;
 
 /**
@@ -145,8 +161,15 @@ trait ReadActions
                 'startXref'   => $this->startXref($tree, $user),
                 'treeDefaultXref' => $tree->getPreference('PEDIGREE_ROOT_ID'),
                 'availableModules' => $this->availableModules($tree, $user),
+                // Ab Stufe 48: wie webtrees Notizen und andere Texte dieses Stammbaums zeigt - 'markdown' (Voreinstellung
+                // von webtrees) oder '' fuer reinen Text (Verwaltung > Stammbaum > Format von Text und Notizen)
+                'formatText'  => $tree->getPreference('FORMAT_TEXT'),
+                // Ab Stufe 60: ob GET Gedcom diesem Benutzer antwortet - wie webtrees selbst den GEDCOM-Text anbietet
+                'showGedcom'  => Auth::isAdmin($user) || $tree->getPreference('SHOW_GEDCOM_RECORD') === '1' && Auth::isEditor($tree, $user),
                 // Anderer Wert als beim letzten Mal = neu laden (siehe lastChangeId())
                 'lastChange'  => $this->lastChangeId($tree),
+                // Ab Stufe 51: wann der Stammbaum zuletzt geaendert wurde, wie "zuletzt aktualisiert" in webtrees
+                'updated'     => $this->treeUpdated($tree),
             ];
         }
 
@@ -182,11 +205,60 @@ trait ReadActions
      * &scope=all: die Suchworte muessen nicht im Namen stehen, sondern irgendwo in den sichtbaren Angaben der Person
      * (Ort, Jahr, Beruf ...) - "Huber Wien" findet die Hubers mit Wien in Geburt, Wohnort usw.
      */
+    private function surnameCounts(Tree $tree): array
+    {
+        // Gezaehlt wird der Hauptname (wie die Liste ohne Suchwort) und nur, wessen Namen der Benutzer sehen darf -
+        // der Familienname einer verborgenen Person erscheint nicht, auch nicht als Zahl. Der Name kommt aus dem
+        // Datensatz wie das Feld surname der Person, nicht aus der Namenstabelle: dort steht, was beim Einspielen
+        // sichtbar war.
+        $counts = [];
+        $total  = 0;
+
+        DB::table('individuals')
+            ->join('name', static function (JoinClause $join): void {
+                $join
+                    ->on('name.n_file', '=', 'individuals.i_file')
+                    ->on('name.n_id', '=', 'individuals.i_id');
+            })
+            ->where('i_file', '=', $tree->id())
+            ->where('n_num', '=', 0)
+            ->orderBy('i_id')
+            ->select(['individuals.*'])
+            ->get()
+            ->map(Registry::individualFactory()->mapper($tree))
+            ->each(function (Individual $individual) use (&$counts, &$total): void {
+                if ($individual->canShowName()) {
+                    $surname          = $this->primarySurname($individual);
+                    $counts[$surname] = ($counts[$surname] ?? 0) + 1;
+                    $total++;
+                }
+            });
+
+        uksort($counts, I18N::comparator());
+
+        $surnames = [];
+
+        foreach ($counts as $surname => $count) {
+            $surnames[] = ['surname' => (string) $surname, 'count' => $count];
+        }
+
+        return ['total' => $total, 'surnames' => $surnames];
+    }
+
     public function getIndividualsAction(ServerRequestInterface $request): ResponseInterface
     {
         $tree  = Validator::attributes($request)->tree();
         $query = trim(Validator::queryParams($request)->string('q', ''));
         $page  = max(1, Validator::queryParams($request)->integer('page', 1));
+
+        // Ab Stufe 51: surnames=1 liefert statt der Personen die Familiennamen mit Anzahl (fuer ein Namensregister),
+        // surname=<Name> die Personen dieses Familiennamens.
+        if (Validator::queryParams($request)->string('surnames', '') === '1') {
+            return response($this->surnameCounts($tree));
+        }
+
+        $surname = Validator::queryParams($request)->string('surname', '');
+        $by_name = array_key_exists('surname', $request->getQueryParams()) && $query === '';
 
         $words  = preg_split('/\s+/', $query, -1, PREG_SPLIT_NO_EMPTY) ?: [];
         $offset = ($page - 1) * self::PAGE_SIZE;
@@ -203,13 +275,22 @@ trait ReadActions
                 })
                 ->where('i_file', '=', $tree->id())
                 ->where('n_num', '=', 0)
+                // Namenstabelle nur als Vorauswahl (auch Zeilen ohne Familiennamen), entschieden wird am Datensatz
+                ->when($by_name, static fn (Builder $q): Builder => $q->where(static fn (Builder $w): Builder => $w
+                    ->whereIn('n_surname', [$surname, '', '@N.N.'])
+                    ->orWhereNull('n_surname')))
                 ->orderBy('n_sort')
                 ->orderBy('i_id')
-                ->offset($offset)
-                ->limit(self::PAGE_SIZE + 1)
+                ->when(!$by_name, static fn (Builder $q): Builder => $q->offset($offset)->limit(self::PAGE_SIZE + 1))
                 ->select(['individuals.*'])
                 ->get()
                 ->map(Registry::individualFactory()->mapper($tree));
+
+            if ($by_name) {
+                $rows = $rows
+                    ->filter(fn (Individual $individual): bool => $individual->canShowName() && $this->primarySurname($individual) === $surname)
+                    ->slice($offset, self::PAGE_SIZE + 1);
+            }
         } elseif (Validator::queryParams($request)->string('scope', '') === 'all') {
             $rows = $this->searchAllFacts($tree, $words);
 
@@ -225,6 +306,11 @@ trait ReadActions
 
         $has_more = $rows->count() > self::PAGE_SIZE;
 
+        // Ab Stufe 61: parents=1 nennt je Person Vater und Mutter (fatherXref, motherXref) aus ihrer ersten Elternfamilie,
+        // wie Pedigree sie waehlt - damit ein Client die Traeger eines Namens selbst zu Zweigen ordnen kann.
+        $with_parents = Validator::queryParams($request)->string('parents', '') === '1';
+        $parent_xref  = static fn (Individual|null $parent): string|null => $parent instanceof Individual && $parent->canShowName() ? $parent->xref() : null;
+
         // Personen mit mehreren Namen tauchen mehrfach auf - je Seite nur einmal ausgeben.
         $seen = [];
         $data = [];
@@ -232,12 +318,117 @@ trait ReadActions
         foreach ($rows->slice(0, self::PAGE_SIZE) as $individual) {
             if (!isset($seen[$individual->xref()]) && $individual->canShowName()) {
                 $seen[$individual->xref()] = true;
-                $data[]                    = $this->personSummary($individual);
+                $summary                   = $this->personSummary($individual);
+
+                if ($with_parents) {
+                    $family                = $individual->childFamilies()->first();
+                    $summary['fatherXref'] = $family instanceof Family ? $parent_xref($family->husband()) : null;
+                    $summary['motherXref'] = $family instanceof Family ? $parent_xref($family->wife()) : null;
+                }
+
+                $data[] = $summary;
             }
         }
 
         return response([
             'query'    => $query,
+            'page'     => $page,
+            'nextPage' => $has_more ? $page + 1 : null,
+            'data'     => $data,
+        ]);
+    }
+
+    /**
+     * Familienliste (ab Stufe 56): ?page=<n>[&surname=<Name>] - wie die Liste "Familien" von webtrees.
+     *
+     * Ohne surname alle Familien, nach dem Namen des Mannes, dann der Frau (Familien ohne Mann stehen vorn).
+     * Mit surname die Partnerfamilien der Personen dieses Familiennamens - dieselbe Auswahl wie Individuals?surname=
+     * (Hauptname, nur wessen Namen der Benutzer sehen darf); eine Familie erscheint also, wenn Mann oder Frau so heisst.
+     * Je Familie beide Partner als Kurzfassung, die Heirat und die Zahl der Kinder, die der Benutzer sehen darf.
+     */
+    public function getFamiliesAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree    = Validator::attributes($request)->tree();
+        $page    = max(1, Validator::queryParams($request)->integer('page', 1));
+        $offset  = ($page - 1) * self::PAGE_SIZE;
+        $surname = Validator::queryParams($request)->string('surname', '');
+
+        if (array_key_exists('surname', $request->getQueryParams())) {
+            $found = [];
+
+            DB::table('individuals')
+                ->join('name', static function (JoinClause $join): void {
+                    $join
+                        ->on('name.n_file', '=', 'individuals.i_file')
+                        ->on('name.n_id', '=', 'individuals.i_id');
+                })
+                ->where('i_file', '=', $tree->id())
+                ->where('n_num', '=', 0)
+                // Namenstabelle nur als Vorauswahl, entschieden wird am Datensatz - wie in getIndividualsAction()
+                ->where(static fn (Builder $w): Builder => $w
+                    ->whereIn('n_surname', [$surname, '', '@N.N.'])
+                    ->orWhereNull('n_surname'))
+                ->orderBy('n_sort')
+                ->orderBy('i_id')
+                ->select(['individuals.*'])
+                ->get()
+                ->map(Registry::individualFactory()->mapper($tree))
+                ->filter(fn (Individual $individual): bool => $individual->canShowName() && $this->primarySurname($individual) === $surname)
+                ->each(static function (Individual $individual) use (&$found): void {
+                    foreach ($individual->spouseFamilies() as $family) {
+                        $found[$family->xref()] ??= $family;
+                    }
+                });
+
+            $rows = (new Collection(array_values($found)))->slice($offset, self::PAGE_SIZE + 1);
+        } else {
+            // Eine Zeile mehr holen, um zu wissen, ob es eine weitere Seite gibt.
+            $rows = DB::table('families')
+                ->leftJoin('name AS husb', static function (JoinClause $join): void {
+                    $join
+                        ->on('husb.n_file', '=', 'families.f_file')
+                        ->on('husb.n_id', '=', 'families.f_husb')
+                        ->where('husb.n_num', '=', 0);
+                })
+                ->leftJoin('name AS wife', static function (JoinClause $join): void {
+                    $join
+                        ->on('wife.n_file', '=', 'families.f_file')
+                        ->on('wife.n_id', '=', 'families.f_wife')
+                        ->where('wife.n_num', '=', 0);
+                })
+                ->where('f_file', '=', $tree->id())
+                ->orderBy('husb.n_sort')
+                ->orderBy('wife.n_sort')
+                ->orderBy('f_id')
+                ->offset($offset)
+                ->limit(self::PAGE_SIZE + 1)
+                ->select(['families.*'])
+                ->get()
+                ->map(Registry::familyFactory()->mapper($tree));
+        }
+
+        $has_more = $rows->count() > self::PAGE_SIZE;
+        $data     = [];
+
+        foreach ($rows->slice(0, self::PAGE_SIZE) as $family) {
+            if (!$family->canShow()) {
+                continue;
+            }
+
+            $husband = $family->husband();
+            $wife    = $family->wife();
+            $data[]  = [
+                'xref'          => $family->xref(),
+                'name'          => $this->recordName($family),
+                'url'           => $family->url(),
+                'husband'       => $husband instanceof Individual ? $this->personSummary($husband) : null,
+                'wife'          => $wife instanceof Individual ? $this->personSummary($wife) : null,
+                'marriage'      => $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace(), '', false, $this->eventCoordinates($family, Gedcom::MARRIAGE_EVENTS, $family->getMarriagePlace())),
+                'childrenCount' => $family->children()->count(),
+            ];
+        }
+
+        return response([
             'page'     => $page,
             'nextPage' => $has_more ? $page + 1 : null,
             'data'     => $data,
@@ -350,6 +541,8 @@ trait ReadActions
     /**
      * Das Hauptfoto einer Person als quadratische Vorschau ihres Ausschnitts (CROP am Verweis): ?xref=I123
      * Antwort ist das Bild selbst. portraitUrl() zeigt hierher, sobald der Verweis einen Ausschnitt hat.
+     * Ab Stufe 66: ?size=200|400|800 - Kantenlaenge in Pixeln (ohne Angabe oder mit einem anderen Wert 200). Feste
+     * Werte, weil jede Groesse eine eigene Datei im Zwischenspeicher belegt.
      */
     public function getPortraitAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -370,7 +563,8 @@ trait ReadActions
 
         $filesystem = $tree->mediaFilesystem();
         $path       = $media_file->filename();
-        $size       = self::THUMB_SIZE;
+        $wanted     = Validator::queryParams($request)->string('size', '');
+        $size       = in_array($wanted, array_map(strval(...), self::PORTRAIT_SIZES), true) ? (int) $wanted : self::THUMB_SIZE;
 
         try {
             $key = implode(':', ['api4webtrees-portrait', $tree->name(), $path, (string) $filesystem->lastModified($path), (string) json_encode($crop), (string) $size]);
@@ -507,7 +701,8 @@ trait ReadActions
 
     /**
      * Ein Medienobjekt mit seinen Dateien und allen verknuepften Personen, je mit ihrem Ausschnitt (CROP am Verweis):
-     * ?xref=M45 - wer auf einem Bild markiert ist.
+     * ?xref=M45 - wer auf einem Bild markiert ist. Ab Stufe 53 auch die Familien und Quellen, an denen es haengt
+     * (wie die Seite des Medienobjekts in webtrees) - ein Kirchenbuchblatt gehoert zu seiner Quelle, nicht zu einer Person.
      */
     public function getMediaObjectAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -533,12 +728,26 @@ trait ReadActions
             }
         }
 
+        $linked   = Registry::container()->get(LinkedRecordService::class);
+        $families = $linked->linkedFamilies($media)->filter(static fn (Family $f): bool => $f->canShow());
+        $sources  = $linked->linkedSources($media)->filter(static fn (Source $s): bool => $s->canShow());
+
         return response([
-            'xref'    => $media->xref(),
-            'title'   => $this->recordName($media),
-            'canEdit' => $media->canEdit(),
-            'files'   => $this->mediaFilesJson($media),
-            'people'  => $people,
+            'xref'     => $media->xref(),
+            'title'    => $this->recordName($media),
+            'canEdit'  => $media->canEdit(),
+            'files'    => $this->mediaFilesJson($media),
+            'people'   => $people,
+            'families' => $families->take(self::LINKED_RECORDS_LIMIT)->map(fn (Family $f): array => [
+                'xref'    => $f->xref(),
+                'name'    => $this->recordName($f),
+                'husband' => $f->husband() instanceof Individual && $f->husband()->canShowName() ? $f->husband()->xref() : null,
+                'wife'    => $f->wife() instanceof Individual && $f->wife()->canShowName() ? $f->wife()->xref() : null,
+            ])->values()->all(),
+            'sources'  => $sources->take(self::LINKED_RECORDS_LIMIT)->map(fn (Source $s): array => [
+                'xref'  => $s->xref(),
+                'title' => $this->recordName($s),
+            ])->values()->all(),
         ]);
     }
 
@@ -555,7 +764,8 @@ trait ReadActions
 
         $parents = [];
         foreach ($individual->childFamilies() as $family) {
-            $parents[] = $this->familyJson($family, null, true);
+            // Ab Stufe 48: pedigree - das Verhaeltnis dieser Person zu diesen Eltern (2 PEDI), null ohne
+            $parents[] = $this->familyJson($family, null, true) + ['pedigree' => $this->pedigree($individual, $family)];
         }
 
         $spouses = [];
@@ -587,6 +797,8 @@ trait ReadActions
             'media'          => $this->mediaJson($individual),
             // ab Stufe 19: wo diese Person Pate, Trauzeuge ... ist (Gegenrichtung zu associates an den Fakten)
             'associatedIn'   => $this->associatedIn($individual),
+            // Ab Stufe 61: die historischen Ereignisse, die webtrees in den Lebenslauf mischt (Module "Historische Ereignisse")
+            'historicEvents' => $this->historicEventsJson($individual),
             // Ab Stufe 30: Forschungsaufgaben (_TODO) und letzte Aenderung (CHAN) der Person
             'tasks'          => $this->tasksJson($individual),
             'lastChange'     => $this->lastChangeJson($individual),
@@ -731,6 +943,8 @@ trait ReadActions
     /**
      * Alle Medienobjekte des Baums, neueste zuerst: ?page=<n>
      * Je Eintrag die verknuepften Personen (hoechstens drei Namen) - fuer die Fotouebersicht der App.
+     * Ab Stufe 66: ?q=<Text> nur Medienobjekte, deren Titel oder Dateiname den Text enthaelt - dieselbe Suche wie
+     * der Filter der Medienliste von webtrees (MediaListModule), zum Auswaehlen eines vorhandenen Bildes.
      */
     public function getMediaListAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -739,8 +953,19 @@ trait ReadActions
         $offset = ($page - 1) * self::MEDIA_PAGE_SIZE;
 
         // Eine Zeile mehr holen, um zu wissen, ob es eine weitere Seite gibt.
-        $rows = DB::table('media')
+        $query  = trim(Validator::queryParams($request)->string('q', ''));
+        $rows   = DB::table('media')
             ->where('m_file', '=', $tree->id())
+            ->when($query !== '', static function (Builder $builder) use ($query): void {
+                $like = '%' . addcslashes($query, '\\%_') . '%';
+
+                $builder->whereIn('m_id', static function (Builder $sub) use ($like): void {
+                    $sub->select('m_id')->from('media_file')->whereColumn('media_file.m_file', '=', 'media.m_file')
+                        ->where(static function (Builder $either) use ($like): void {
+                            $either->where('multimedia_file_refn', 'LIKE', $like)->orWhere('descriptive_title', 'LIKE', $like);
+                        });
+                });
+            })
             ->orderByDesc('m_id')
             ->offset($offset)
             ->limit(self::MEDIA_PAGE_SIZE + 1)
@@ -771,7 +996,7 @@ trait ReadActions
             'page'     => $page,
             'nextPage' => $rows->count() > self::MEDIA_PAGE_SIZE ? $page + 1 : null,
             'data'     => $data,
-        ]);
+        ] + ($query === '' ? [] : ['query' => $query]));
     }
 
     /**
@@ -914,6 +1139,304 @@ trait ReadActions
     }
 
     /**
+     * Kalender (ab Stufe 58): ?view=day|month|year&year=1890&month=3&day=12[&events=BIRT MARR][&of=living|recent][&sex=M|F]
+     *
+     * Wie die Kalenderseite von webtrees und mit denselben Funktionen (CalendarService): day - die Jahrestage, die auf
+     * diesen Tag fallen; month - dasselbe fuer jeden Tag des Monats, Ereignisse ohne gueltigen Tag unter day 0 ("Tag
+     * nicht gesetzt"); year - die Ereignisse, die in diesem Jahr stattfanden (years ist dann 0, day null). events
+     * waehlt die Ereignisse (ohne Angabe alle ausser denen, die webtrees auslaesst: Wohnort, Volkszaehlung, Notiz ...),
+     * of nur Lebende (living) oder nur die letzten 100 Jahre (recent), sex nur ein Geschlecht (gilt fuer Personen).
+     * Gregorianischer Kalender; ein Ereignis, das in einem anderen Kalender notiert ist, steht an seinem Tag.
+     *
+     * Die Eintraege haben die Form von Anniversaries, mit day statt inDays, in der Reihenfolge Tag, Datum des
+     * Ereignisses. Tag und Jahr: hoechstens CALENDAR_LIMIT. Monat: hoechstens CALENDAR_DAY_LIMIT je Tag, perDay nennt
+     * je Tag die volle Zahl. total und more sagen, ob es mehr gab.
+     */
+    public function getCalendarAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree   = Validator::attributes($request)->tree();
+        $params = Validator::queryParams($request);
+        $now    = Registry::timestampFactory()->now();
+        $view   = $params->string('view', 'day');
+        $year   = $params->integer('year', (int) $now->format('Y'));
+        $month  = $params->integer('month', (int) $now->format('n'));
+        $day    = $params->integer('day', (int) $now->format('j'));
+        $of     = $params->string('of', '');
+        $sex    = $params->string('sex', '');
+        $events = trim((string) preg_replace('/[^_A-Z ]+/', ' ', strtoupper($params->string('events', ''))));
+
+        $calendar = new GregorianCalendar();
+
+        if (
+            !in_array($view, ['day', 'month', 'year'], true) || !in_array($of, ['', 'living', 'recent'], true) || !in_array($sex, ['', 'M', 'F'], true)
+            || $year < 1 || $year > 9999 || $month < 1 || $month > 12 || $day < 1 || $day > $calendar->daysInMonth($year, $month)
+        ) {
+            return $this->error(400, 'invalid-value');
+        }
+
+        $service = Registry::container()->get(CalendarService::class);
+        // [Tag, Fakt] - Tag 0: ohne gueltigen Tag (Monatsansicht), null: Jahresansicht
+        $found = [];
+
+        if ($view === 'year') {
+            foreach ($service->getCalendarEvents($calendar->ymdToJd($year, 1, 1), $calendar->ymdToJd($year, 12, 31), $events, $tree, $of, $sex) as $fact) {
+                $found[] = [null, $fact];
+            }
+        } elseif ($view === 'day') {
+            foreach ($service->getAnniversaryEvents($calendar->ymdToJd($year, $month, $day), $events, $tree, $of, $sex) as $fact) {
+                $found[] = [$day, $fact];
+            }
+        } else {
+            for ($d = 1, $last = $calendar->daysInMonth($year, $month); $d <= $last; $d++) {
+                foreach ($service->getAnniversaryEvents($calendar->ymdToJd($year, $month, $d), $events, $tree, $of, $sex) as $fact) {
+                    // Wie die Monatsansicht von webtrees: ein Tag, den es im Kalender des Ereignisses gibt, sonst "Tag nicht gesetzt".
+                    $own     = $fact->date()->minimumDate();
+                    $found[] = [$own->day >= 1 && $own->day <= $own->daysInMonth() ? $d : 0, $fact];
+                }
+            }
+        }
+
+        // Erst billig auswaehlen und ordnen, dann nur die ersten CALENDAR_LIMIT ausfuehrlich beschreiben.
+        $candidates = [];
+
+        foreach ($found as [$on_day, $fact]) {
+            $record = $fact->record();
+
+            if (!$record->canShow() || !$fact->canShow()) {
+                continue;
+            }
+
+            // Derselbe Fakt kommt mehrfach, wenn Anfang und Ende eines Zeitraums oder zwei Kalender treffen.
+            $candidates[$record->xref() . '|' . $fact->id() . '|' . $on_day] ??= [$on_day === 0 ? 99 : (int) $on_day, $fact->date()->minimumJulianDay(), $record->xref(), $on_day, $fact];
+        }
+
+        $candidates = array_values($candidates);
+        usort($candidates, static fn (array $a, array $b): int => array_slice($a, 0, 3) <=> array_slice($b, 0, 3));
+
+        $per_day = [];
+
+        if ($view === 'month') {
+            // Je Tag begrenzen, nicht je Antwort: der Monat bleibt bis zum letzten Tag vollstaendig. Wo ein Tag mehr hat,
+            // bleiben wie in Anniversaries zuerst die Lebenden, dann die runden Jahrestage (25, 50 ...), dann die aeltesten
+            // Ereignisse; perDay nennt je Tag die volle Zahl, den ganzen Tag liefert view=day.
+            $by_day = [];
+
+            foreach ($candidates as $candidate) {
+                $by_day[$candidate[0]][] = $candidate;
+            }
+
+            $chosen = [];
+
+            foreach ($by_day as $entries) {
+                $per_day[] = ['day' => $entries[0][3], 'total' => count($entries)];
+
+                if (count($entries) > self::CALENDAR_DAY_LIMIT) {
+                    $ranked = [];
+
+                    foreach ($entries as $entry) {
+                        $record = $entry[4]->record();
+                        $living = $record instanceof Individual
+                            ? !$record->isDead()
+                            : $record instanceof Family && $record->spouses()->every(static fn (Individual $spouse): bool => !$spouse->isDead());
+                        $round    = $entry[4]->anniv > 0 && $entry[4]->anniv % self::ROUND_ANNIVERSARY_YEARS === 0;
+                        $ranked[] = [$living ? 0 : 1, $round ? 0 : 1, $entry[1], $entry[2], $entry];
+                    }
+
+                    usort($ranked, static fn (array $a, array $b): int => array_slice($a, 0, 4) <=> array_slice($b, 0, 4));
+                    $entries = array_map(static fn (array $r): array => $r[4], array_slice($ranked, 0, self::CALENDAR_DAY_LIMIT));
+                    usort($entries, static fn (array $a, array $b): int => array_slice($a, 0, 3) <=> array_slice($b, 0, 3));
+                }
+
+                $chosen = [...$chosen, ...$entries];
+            }
+        } else {
+            $chosen = array_slice($candidates, 0, self::CALENDAR_LIMIT);
+        }
+
+        $data = [];
+
+        foreach ($chosen as [, , , $on_day, $fact]) {
+            $record = $fact->record();
+            $couple = [];
+
+            if ($record instanceof Family) {
+                foreach ($record->spouses() as $spouse) {
+                    $couple[] = $this->personShort($spouse);
+                }
+            }
+
+            $data[] = [
+                'day'    => $on_day,
+                'tag'    => $this->shortTag($fact->tag()),
+                'label'  => $this->factLabel($fact),
+                'years'  => (int) $fact->anniv,
+                'date'   => $this->dateJson($fact->date(), $fact->attribute('DATE')),
+                'xref'   => $record->xref(),
+                'name'   => $this->recordName($record),
+                'person' => $record instanceof Individual ? $this->personShort($record) : null,
+                'couple' => $couple,
+            ];
+        }
+
+        return response([
+            'view'  => $view,
+            'year'  => $year,
+            'month' => $view === 'year' ? null : $month,
+            'day'   => $view === 'day' ? $day : null,
+            'data'   => $data,
+            'perDay' => $per_day,
+            'total'  => count($candidates),
+            'more'   => count($candidates) > count($data),
+        ]);
+    }
+
+    /**
+     * Ab Stufe 61: die historischen Ereignisse zwischen Geburt und Tod der Person aus den dafuer eingeschalteten Modulen
+     * von webtrees (britische Monarchen, US-Praesidenten ...), wie sie der Reiter "Fakten und Ereignisse" einmischt -
+     * ausgewaehlt vom Dienst des Kerns, nach Datum sortiert. Leer, wenn kein solches Modul eingeschaltet ist.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    private function historicEventsJson(Individual $individual): array
+    {
+        if (!$individual->canShow()) {
+            return [];
+        }
+
+        return Registry::container()->get(IndividualFactsService::class)->historicFacts($individual)
+            ->sort(static fn (Fact $a, Fact $b): int => $a->date()->julianDay() <=> $b->date()->julianDay())
+            ->map(fn (Fact $fact): array => [
+                'tag'   => $this->shortTag($fact->tag()),
+                'label' => $this->factLabel($fact),
+                'value' => $this->plainLines($fact->value()),
+                'type'  => $this->plainLines($fact->attribute('TYPE')),
+                'date'  => $this->dateJson($fact->date()),
+                'place' => $this->placeJson($fact->place(), null, null),
+                'note'  => $this->plainLines($fact->attribute('NOTE')),
+                'source' => $fact->attribute('SOUR'),
+            ])
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Statistik des Baums (ab Stufe 59): die Zahlen des Diagramms "Statistik" von webtrees - Personen nach Geschlecht
+     * und lebend/verstorben, Geburten, Todesfaelle, Heiraten und Scheidungen (Summe und je Jahrhundert), Familien und
+     * Kinder, Datensaetze je Art.
+     *
+     * Gezaehlt wird mit der Zaehlklasse des Kerns (StatisticsData) und damit wie dort: alle Datensaetze des Baums, auch
+     * die, die der Benutzer nicht sehen darf - Namen oder Daten einzelner Personen nennt die Antwort nicht. Wie im Kern
+     * nur, wenn das Diagramm "Statistik" fuer den Benutzer freigegeben ist (sonst chart-disabled).
+     */
+    public function getStatisticsAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree  = Validator::attributes($request)->tree();
+        $chart = Registry::container()->get(ModuleService::class)
+            ->findByComponent(ModuleChartInterface::class, $tree, Auth::user())
+            ->first(static fn ($module): bool => $module instanceof StatisticsChartModule);
+
+        if ($chart === null) {
+            return $this->error(403, 'chart-disabled');
+        }
+
+        $data = new StatisticsData($tree, Registry::container()->get(UserService::class));
+
+        // Ab Stufe 61: die uebrigen Zahlen der Seite, in den drei Teilen, in denen der Kern sie nachlaedt
+        $part = Validator::queryParams($request)->string('part', '');
+
+        if ($part !== '') {
+            $answer = match ($part) {
+                'individuals' => $this->statisticsIndividuals($tree, $data),
+                'families'    => $this->statisticsFamilies($tree, $data),
+                'other'       => $this->statisticsOther($tree, $data),
+                default       => null,
+            };
+
+            return $answer === null ? $this->error(400, 'invalid-value') : response(['part' => $part] + $answer);
+        }
+
+        // Das Geschlecht nicht ueber countIndividualsBySex(): die Funktion nimmt in webtrees 2.2 einen Text, in 2.3 ein Enum.
+        $by_sex = DB::table('individuals')
+            ->where('i_file', '=', $tree->id())
+            ->groupBy(['i_sex'])
+            ->selectRaw('i_sex, COUNT(*) AS n')
+            ->pluck('n', 'i_sex');
+
+        $total   = $data->countIndividuals();
+        $males   = (int) ($by_sex['M'] ?? 0);
+        $females = (int) ($by_sex['F'] ?? 0);
+
+        return response([
+            'individuals' => [
+                'total'    => $total,
+                'males'    => $males,
+                'females'  => $females,
+                'unknown'  => max(0, $total - $males - $females),
+                'living'   => $data->countIndividualsLiving(),
+                'deceased' => $data->countIndividualsDeceased(),
+            ],
+            'events' => [
+                'births'             => $data->countIndividualsWithEvents(['BIRT']),
+                'deaths'             => $data->countIndividualsWithEvents(['DEAT']),
+                'marriages'          => $data->countFamiliesWithEvents(['MARR']),
+                'divorces'           => $data->countFamiliesWithEvents(['DIV']),
+                'birthsByCentury'    => $this->eventsByCentury($tree, $data, 'BIRT'),
+                'deathsByCentury'    => $this->eventsByCentury($tree, $data, 'DEAT'),
+                'marriagesByCentury' => $this->eventsByCentury($tree, $data, 'MARR'),
+            ],
+            'families' => [
+                'total'           => $data->countFamilies(),
+                'withoutChildren' => $data->countFamiliesWithNoChildren(),
+                'averageChildren' => round($data->averageChildrenPerFamily(), 2),
+            ],
+            'records' => [
+                'total'        => $data->countAllRecords(),
+                'sources'      => $data->countSources(),
+                'notes'        => $data->countNotes(),
+                'repositories' => $data->countRepositories(),
+                'media'        => $data->countMedia(),
+                'places'       => $data->countAllPlaces(),
+            ],
+        ]);
+    }
+
+    /**
+     * Ereignisse je Jahrhundert: Anzahl und Bezeichnung von StatisticsData::countEventsByCentury(), dazu das Jahrhundert
+     * als Zahl (der Kern nennt nur die uebersetzte Bezeichnung). Die Zahl kommt aus derselben Abfrage wie dort - gleiche
+     * Auswahl, gleiche Reihenfolge -, darum passen beide Listen Zeile fuer Zeile zusammen; wo nicht, bleibt century null.
+     *
+     * @return array<int,array{century:int|null,label:string,count:int}>
+     */
+    private function eventsByCentury(Tree $tree, StatisticsData $data, string $event): array
+    {
+        $rows    = $data->countEventsByCentury($event);
+        $numbers = DB::table('dates')
+            ->where('d_file', '=', $tree->id())
+            ->where('d_fact', '=', $event)
+            ->whereIn('d_type', ['@#DGREGORIAN@', '@#DJULIAN@'])
+            ->where('d_year', '<>', 0)
+            ->selectRaw('ROUND((d_year + 49) / 100, 0) AS century, COUNT(*) AS total')
+            ->groupBy(['century'])
+            ->orderBy('century')
+            ->get()
+            ->map(static fn (object $row): array => [(int) $row->century, (int) $row->total])
+            ->all();
+
+        $same = count($rows) === count($numbers);
+        $out  = [];
+
+        foreach ($rows as $i => [$label, $count]) {
+            $out[] = [
+                'century' => $same && $numbers[$i][1] === (int) $count ? $numbers[$i][0] : null,
+                'label'   => $this->plain((string) $label),
+                'count'   => (int) $count,
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
      * Eine Familie: ?xref=F123
      */
     public function getFamilyAction(ServerRequestInterface $request): ResponseInterface
@@ -927,7 +1450,7 @@ trait ReadActions
             return $denied;
         }
 
-        return response($this->familyJson($family, null) + ['media' => $this->mediaJson($family), 'tasks' => $this->tasksJson($family), 'lastChange' => $this->lastChangeJson($family)]);
+        return response($this->familyJson($family, null) + ['canEdit' => $family->canEdit(), 'media' => $this->mediaJson($family), 'tasks' => $this->tasksJson($family), 'lastChange' => $this->lastChangeJson($family)]);
     }
 
     /**
@@ -979,6 +1502,10 @@ trait ReadActions
                 'n'          => $n,
                 'person'     => $this->personSummary($individual),
                 'hasParents' => $family instanceof Family && ($family->husband() instanceof Individual || $family->wife() instanceof Individual),
+                // Ab Stufe 64: die Heirat der Eltern (des Paars 2n und 2n+1), wie families[].marriage bei den Nachkommen
+                'parentsMarriage' => $family instanceof Family && $family->canShow()
+                    ? $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace(), '', false, $this->eventCoordinates($family, Gedcom::MARRIAGE_EVENTS, $family->getMarriagePlace()))
+                    : null,
             ];
 
             if ($with_siblings) {
@@ -1003,7 +1530,7 @@ trait ReadActions
     }
 
     /**
-     * Verwandtschaft zweier Personen (ab Stufe 13): ?xref1=I1&xref2=I2[&ancestors=1]
+     * Verwandtschaft zweier Personen (ab Stufe 13): ?xref1=I1&xref2=I2[&ancestors=1][&recursion=N]
      *
      * Wie das Diagramm "Verwandtschaft" von webtrees: kuerzeste Wege ueber die Familien (Dijkstra ueber FAMS/FAMC),
      * hoechstens MAX_RELATIONSHIP_PATHS davon. Bei Ahnenschwund gibt es mehrere gleich kurze Wege. Je Weg die Schritte
@@ -1013,6 +1540,10 @@ trait ReadActions
      * Datenschutz wie im Diagramm: das Diagramm muss fuer den Benutzer freigegeben sein, beide Personen sichtbar (oder
      * die Baumeinstellung "private Verwandtschaften zeigen" an). Personen unterwegs erscheinen, wie im Diagramm, als
      * Kurzfassung - fuer nicht sichtbare also "Privat" ohne Daten. "Nur ueber Vorfahren" des Baums gilt auch hier.
+     *
+     * Ab Stufe 54 recursion=N: auch Umwege, wie "Alle moeglichen Beziehungen finden" im Diagramm - N ist die Zahl der
+     * Familien, die die Suche gleichzeitig umgehen darf, begrenzt durch die Baumeinstellung RELATIONSHIP_RECURSION.
+     * Ohne Angabe 0: nur die kuerzesten Wege, wie bisher. Dann hoechstens MAX_RELATIONSHIP_DETOUR_PATHS Wege.
      */
     public function getRelationshipAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -1042,7 +1573,13 @@ trait ReadActions
         $ancestors = $tree->getPreference('RELATIONSHIP_ANCESTORS', RelationshipsChartModule::DEFAULT_ANCESTORS) === '1'
             || $params->boolean('ancestors', false);
 
-        $all   = $first->xref() === $second->xref() ? [[$first->xref()]] : $this->relationshipPaths($first, $second, $ancestors);
+        $max_recursion = max(0, (int) $tree->getPreference('RELATIONSHIP_RECURSION', RelationshipsChartModule::DEFAULT_RECURSION));
+        // Eigener Validator: an $params haengt noch die Regel isXref() der beiden Kennungen.
+        $recursion     = min($max_recursion, max(0, Validator::queryParams($request)->integer('recursion', 0)));
+        $limit         = $recursion > 0 ? self::MAX_RELATIONSHIP_DETOUR_PATHS : self::MAX_RELATIONSHIP_PATHS;
+        $cut           = false;
+
+        $all   = $first->xref() === $second->xref() ? [[$first->xref()]] : $this->relationshipPaths($first, $second, $ancestors, $recursion, $limit + 1, $cut);
         $paths = [];
 
         foreach ($all as $path) {
@@ -1053,7 +1590,7 @@ trait ReadActions
                 $paths[] = $json;
             }
 
-            if (count($paths) === self::MAX_RELATIONSHIP_PATHS) {
+            if (count($paths) === $limit) {
                 break;
             }
         }
@@ -1063,17 +1600,24 @@ trait ReadActions
             'xref2'     => $second->xref(),
             'ancestors' => $ancestors,
             'paths'     => $paths,
-            'more'      => count($all) > count($paths),
+            'more'      => $cut || count($all) > count($paths),
+            'recursion'    => $recursion,
+            'maxRecursion' => $max_recursion,
         ]);
     }
 
     /**
-     * Die kuerzesten Wege von $first zu $second als abwechselnde Liste Person, Familie, Person ... - der Graph wie in
-     * RelationshipsChartModule::calculateRelationships() (dort privat, deshalb hier nachgebaut, ohne die Umwege).
+     * Die kuerzesten Wege von $first zu $second als abwechselnde Liste Person, Familie, Person ... - Graph und Suche
+     * wie in RelationshipsChartModule::calculateRelationships() (dort privat, deshalb hier nachgebaut).
+     *
+     * Mit $recursion > 0 auch Umwege, in der Reihenfolge des Diagramms: fuer jeden gefundenen Weg wird der Reihe nach
+     * eine seiner Familien gesperrt und neu gesucht; $recursion ist die Zahl der zugleich gesperrten Familien. Jede
+     * Sperrliste loest eine Suche ueber den ganzen Baum aus - darum endet die Suche, sobald $stop Wege gefunden sind,
+     * spaetestens nach MAX_RELATIONSHIP_SEARCHES Sperrlisten ($cut wird dann true).
      *
      * @return list<list<string>>
      */
-    private function relationshipPaths(Individual $first, Individual $second, bool $ancestors): array
+    private function relationshipPaths(Individual $first, Individual $second, bool $ancestors, int $recursion = 0, int $stop = PHP_INT_MAX, bool &$cut = false): array
     {
         $tree_id = $first->tree()->id();
         $rows    = DB::table('link')
@@ -1098,13 +1642,58 @@ trait ReadActions
             return [];
         }
 
-        $paths = [];
+        $dijkstra = new Dijkstra($graph);
+        $paths    = [];
+        $queue    = [];
+        $tried    = [];
+        $done     = 0;
 
-        foreach ((new Dijkstra($graph))->shortestPaths($first->xref(), $second->xref()) as $path) {
-            // Die Bibliothek macht aus Kennungen wie "123" Zahlen.
-            $path = array_map(static fn ($xref): string => (string) $xref, $path);
+        foreach ($dijkstra->shortestPaths($first->xref(), $second->xref()) as $shortest) {
+            $queue[] = ['path' => $shortest, 'exclude' => []];
 
-            $paths[implode('-', $path)] = $path;
+            // Jeden Weg der Schlange einmal ansehen; Umwege haengen sich hinten an.
+            for (; $done < count($queue); $done++) {
+                $next = $queue[$done];
+                // Die Bibliothek macht aus Kennungen wie "123" Zahlen.
+                $path = array_map(static fn ($xref): string => (string) $xref, $next['path']);
+
+                $paths[implode('-', $path)] = $path;
+
+                if ($recursion > 0 && count($paths) >= $stop) {
+                    break 2;
+                }
+
+                // Fuer jede Familie des Wegs (von hinten): sperren und neu suchen.
+                for ($n = count($path) - 2; $n >= 1; $n -= 2) {
+                    $exclude = $next['exclude'];
+
+                    if (count($exclude) >= $recursion) {
+                        continue;
+                    }
+
+                    $exclude[] = $path[$n];
+                    sort($exclude);
+                    $key = implode('-', $exclude);
+
+                    // Jede Sperrliste nur einmal.
+                    if (isset($tried[$key])) {
+                        continue;
+                    }
+
+                    $tried[$key] = true;
+
+                    // Obergrenze der Suchlaeufe: was bis dahin gefunden ist, gilt; "more" meldet den Abbruch.
+                    if (count($tried) > self::MAX_RELATIONSHIP_SEARCHES) {
+                        $cut = true;
+
+                        break 3;
+                    }
+
+                    foreach ($dijkstra->shortestPaths($first->xref(), $second->xref(), $exclude) as $detour) {
+                        $queue[] = ['path' => $detour, 'exclude' => $exclude];
+                    }
+                }
+            }
         }
 
         return array_values($paths);
@@ -1188,7 +1777,7 @@ trait ReadActions
 
         $first  = Registry::individualFactory()->make($path[0], $tree);
         $nodes  = [$first];
-        $steps  = [['person' => $this->personSummary($first), 'relation' => null, 'family' => null]];
+        $steps  = [['person' => $this->personSummary($first), 'relation' => null, 'birthOrder' => null, 'family' => null]];
         // Gemeinsame Vorfahren: wo der Weg vom Hinauf (Eltern) ins Hinab (Kinder, Geschwister) wechselt. Nur bei
         // Blutsverwandtschaft - geht der Weg ueber einen Ehepartner, gibt es keine gemeinsamen Vorfahren.
         $peak   = [];
@@ -1229,7 +1818,11 @@ trait ReadActions
 
             $nodes[] = $family;
             $nodes[] = $next;
-            $steps[] = ['person' => $this->personSummary($next), 'relation' => $relation, 'family' => $family->xref()];
+            // Ab Stufe 54: bei Geschwistern, ob die Person aelter oder juenger ist als die davor (oder ihr Zwilling) -
+            // wie an der Linie im Diagramm des Kerns.
+            $previous = Registry::individualFactory()->make($path[$i - 1], $tree);
+            $order    = $set[0] === 'brother' && $previous instanceof Individual ? $this->birthOrder($previous, $next) : null;
+            $steps[]  = ['person' => $this->personSummary($next), 'relation' => $relation, 'birthOrder' => $order, 'family' => $family->xref()];
         }
 
         // Nur hinauf: xref2 ist selbst Vorfahr von xref1.
@@ -1247,6 +1840,36 @@ trait ReadActions
             'commonAncestors' => $inlaw ? [] : $peak,
             'steps'           => $steps,
         ];
+    }
+
+    /**
+     * Ist $to aelter oder juenger als $from, oder ihr Zwilling? Dieselbe Regel wie RelationshipService::
+     * legacyNameAlgorithm() des Kerns, mit der das Diagramm "Beziehungen" die Linie zwischen Geschwistern beschriftet:
+     * verglichen wird getBirthDate() (Geburt, sonst Taufe); Zwilling bei weniger als zwei Tagen Abstand und Tagesangabe
+     * auf beiden Seiten; null ohne Datum oder wenn sich die Zeitraeume ueberschneiden.
+     */
+    private function birthOrder(Individual $from, Individual $to): string|null
+    {
+        $dob1 = $from->getBirthDate();
+        $dob2 = $to->getBirthDate();
+
+        if (!$dob1->isOK() || !$dob2->isOK()) {
+            return null;
+        }
+
+        if (abs($dob1->julianDay() - $dob2->julianDay()) < 2 && $dob1->minimumDate()->day > 0 && $dob2->minimumDate()->day > 0) {
+            return 'twin';
+        }
+
+        if ($dob1->maximumJulianDay() < $dob2->minimumJulianDay()) {
+            return 'younger';
+        }
+
+        if ($dob1->minimumJulianDay() > $dob2->maximumJulianDay()) {
+            return 'older';
+        }
+
+        return null;
     }
 
     /** HUSB, WIFE oder CHIL - wie die Person in der Familie steht ('' wenn gar nicht). */
@@ -1385,7 +2008,7 @@ trait ReadActions
             'husband'  => $family->husband()?->xref(),
             'wife'     => $family->wife()?->xref(),
             'children' => $family->children()->map(static fn (Individual $child): string => $child->xref())->values()->all(),
-            'marriage' => $visible ? $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace()) : null,
+            'marriage' => $visible ? $this->eventJson($family->getMarriageDate(), $family->getMarriagePlace(), '', false, $this->eventCoordinates($family, Gedcom::MARRIAGE_EVENTS, $family->getMarriagePlace())) : null,
             'facts'    => $visible ? $this->factsJson($family) : [],
             'media'    => $visible ? $this->mediaJson($family) : [],
         ];
@@ -1502,6 +2125,218 @@ trait ReadActions
     }
 
     /**
+     * Alle gemeinsamen Notizen des Baums (ab Stufe 57), wie die Liste "Gemeinsame Notizen" von webtrees: Kennung, erste
+     * Zeile und wie viele Personen, Familien, Quellen und Medien darauf verweisen. Gezaehlt wird wie dort und wie uses
+     * in Sources: alle Verweise des Baums, nicht nur die fuer den Benutzer sichtbaren.
+     */
+    public function getNotesAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree = Validator::attributes($request)->tree();
+
+        $count = static fn (string $table, string $file, string $id): Collection => DB::table('link')
+            ->join($table, static function (JoinClause $join) use ($file, $id): void {
+                $join
+                    ->on($file, '=', 'l_file')
+                    ->on($id, '=', 'l_from');
+            })
+            ->where('l_file', '=', $tree->id())
+            ->where('l_type', '=', 'NOTE')
+            ->groupBy(['l_to'])
+            ->selectRaw('l_to, COUNT(DISTINCT l_from) AS n')
+            ->pluck('n', 'l_to');
+
+        $individuals = $count('individuals', 'i_file', 'i_id');
+        $families    = $count('families', 'f_file', 'f_id');
+        $sources     = $count('sources', 's_file', 's_id');
+        $media       = $count('media', 'm_file', 'm_id');
+        $comparator  = Compat::comparator();
+
+        $notes = DB::table('other')
+            ->where('o_file', '=', $tree->id())
+            ->where('o_type', '=', Note::RECORD_TYPE)
+            ->get()
+            ->map(Registry::noteFactory()->mapper($tree))
+            ->filter(static fn ($note): bool => $note instanceof Note && $note->canShow())
+            ->map(fn (Note $note): array => [
+                'xref'    => $note->xref(),
+                'title'   => $this->recordName($note),
+                'canEdit' => $note->canEdit(),
+                'url'     => $note->url(),
+                'counts'  => [
+                    'individuals' => (int) ($individuals[$note->xref()] ?? 0),
+                    'families'    => (int) ($families[$note->xref()] ?? 0),
+                    'sources'     => (int) ($sources[$note->xref()] ?? 0),
+                    'media'       => (int) ($media[$note->xref()] ?? 0),
+                ],
+            ])
+            ->sort(static fn (array $a, array $b): int => $comparator($a['title'], $b['title']))
+            ->values()
+            ->all();
+
+        return response(['total' => count($notes), 'notes' => $notes]);
+    }
+
+    /**
+     * Der GEDCOM-Text eines Datensatzes zum Ansehen (ab Stufe 60): ?xref=I1 - Person, Familie, Quelle, Archiv, Notiz,
+     * Medienobjekt oder jeder andere Datensatz des Baums.
+     *
+     * Wer ihn bekommt, regelt webtrees: der Kern bietet den GEDCOM-Text ("GEDCOM-Datensatz bearbeiten") Verwaltern
+     * der Website an und, wenn die Baumeinstellung SHOW_GEDCOM_RECORD ("Benutzern erlauben, GEDCOM-Datensaetze zu
+     * sehen") eingeschaltet ist, jedem, der den Datensatz bearbeiten darf. Alle anderen: gedcom-hidden. Der Rohtext
+     * zeigt mehr als die aufbereiteten Felder (Aufgaben, Aenderungsvermerk mit Benutzername).
+     * Gefiltert wird mit privatizeGedcom() des Kerns und der Stufe des Benutzers, so wie webtrees einen Datensatz beim
+     * Export filtert: Zeilen, die der Benutzer nicht sehen darf, und Verweise auf Datensaetze, die er nicht sehen
+     * darf, fehlen. Nur lesend; geschrieben wird weiter ueber die Schreibrouten.
+     */
+    public function getGedcomAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree   = Validator::attributes($request)->tree();
+        $record = Registry::gedcomRecordFactory()->make($this->xref($request), $tree);
+        $denied = $this->denyShow($record);
+
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        if (!Auth::isAdmin() && !($tree->getPreference('SHOW_GEDCOM_RECORD') === '1' && $record->canEdit())) {
+            return $this->error(403, 'gedcom-hidden');
+        }
+
+        return response([
+            'xref'    => $record->xref(),
+            'type'    => $record->tag(),
+            'name'    => $this->recordName($record),
+            'canEdit' => $record->canEdit(),
+            'gedcom'  => $record->isPendingDeletion() ? $record->privatizeGedcom(Auth::accessLevel($tree)) : $this->rawGedcom($record)['gedcom'],
+        ]);
+    }
+
+    /**
+     * Der Text eines Datensatzes, wie ihn der Benutzer sehen darf - Grundlage von GET Gedcom und POST Gedcom (Stufe 66).
+     * Dieselben Regeln wie privatizeGedcom() des Kerns: Fakten, die der Benutzer nicht sehen darf, fehlen, ebenso
+     * Verweise auf Datensaetze, die es nicht gibt oder die er nicht sehen darf. Anders als dort der Stand mit den
+     * ausstehenden Aenderungen, in der Reihenfolge des Datensatzes (privatizeGedcom() nennt bei einer ausstehenden
+     * Aenderung die alte und die neue Fassung eines Fakts).
+     * hidden: die Fakten, die fehlen. hiddenLinks: in einem sichtbaren Fakt fehlt ein Verweis auf einen vorhandenen
+     * Datensatz - wer diesen Text zurueckschreibt, wuerde den Verweis loeschen.
+     *
+     * @return array{gedcom:string,hidden:list<string>,hiddenLinks:bool}
+     */
+    private function rawGedcom(GedcomRecord $record): array
+    {
+        $level   = Auth::accessLevel($record->tree());
+        $visible = $record->facts([], false, $level, true)->map(static fn (Fact $fact): string => $fact->gedcom())->all();
+        $parts   = preg_split('/\n(?=1)/', $record->gedcom()) ?: [''];
+        $gedcom  = (string) array_shift($parts);
+        $hidden  = [];
+
+        foreach ($parts as $part) {
+            if (in_array($part, $visible, true)) {
+                $gedcom .= "\n" . $part;
+            } else {
+                $hidden[] = $part;
+            }
+        }
+
+        $hidden_links = false;
+        preg_match_all('/\n(\d) ' . Gedcom::REGEX_TAG . ' @(' . Gedcom::REGEX_XREF . ')@/', $gedcom, $matches, PREG_SET_ORDER);
+
+        foreach ($matches as $match) {
+            $target = Registry::gedcomRecordFactory()->make($match[2], $record->tree());
+
+            if ($target === null || !$target->canShow($level)) {
+                $next         = 1 + (int) $match[1];
+                $pattern      = '/\n' . $match[1] . ' ' . Gedcom::REGEX_TAG . ' @' . preg_quote($match[2], '/') . '@(\n[' . $next . '-9].*)*/';
+                $gedcom       = (string) preg_replace($pattern, '', $gedcom);
+                $hidden_links = $hidden_links || $target !== null;
+            }
+        }
+
+        return ['gedcom' => $gedcom, 'hidden' => $hidden, 'hiddenLinks' => $hidden_links];
+    }
+
+    /**
+     * Eine gemeinsame Notiz (ab Stufe 57): ?xref=N1 - der Text und die Personen, Familien, Quellen und Medien, die
+     * darauf verweisen (nur sichtbare, hoechstens LINKED_RECORDS_LIMIT je Art).
+     */
+    public function getNoteAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree   = Validator::attributes($request)->tree();
+        $note   = Registry::noteFactory()->make($this->xref($request), $tree);
+        $denied = $this->denyShow($note);
+
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $linked      = Registry::container()->get(LinkedRecordService::class);
+        $individuals = $linked->linkedIndividuals($note)->filter(static fn (Individual $i): bool => $i->canShow());
+        $families    = $linked->linkedFamilies($note)->filter(static fn (Family $f): bool => $f->canShow());
+        $sources     = $linked->linkedSources($note)->filter(static fn (Source $s): bool => $s->canShow());
+        $media       = $linked->linkedMedia($note)->filter(static fn (Media $m): bool => $m->canShow());
+
+        return response([
+            'xref'        => $note->xref(),
+            'title'       => $this->recordName($note),
+            'text'        => $note->getNote(),
+            'canEdit'     => $note->canEdit(),
+            'url'         => $note->url(),
+            'individuals' => $individuals->take(self::LINKED_RECORDS_LIMIT)->map(fn (Individual $i): array => $this->personShort($i))->values()->all(),
+            'families'    => $families->take(self::LINKED_RECORDS_LIMIT)->map(fn (Family $f): array => [
+                'xref'    => $f->xref(),
+                'name'    => $this->recordName($f),
+                'husband' => $f->husband() instanceof Individual && $f->husband()->canShowName() ? $f->husband()->xref() : null,
+                'wife'    => $f->wife() instanceof Individual && $f->wife()->canShowName() ? $f->wife()->xref() : null,
+            ])->values()->all(),
+            'sources'     => $sources->take(self::LINKED_RECORDS_LIMIT)->map(fn (Source $s): array => ['xref' => $s->xref(), 'title' => $this->recordName($s)])->values()->all(),
+            'media'       => $media->take(self::LINKED_RECORDS_LIMIT)->map(fn (Media $m): array => ['xref' => $m->xref(), 'title' => $this->recordName($m)])->values()->all(),
+            'moreIndividuals' => max(0, $individuals->count() - self::LINKED_RECORDS_LIMIT),
+            'moreFamilies'    => max(0, $families->count() - self::LINKED_RECORDS_LIMIT),
+            'moreSources'     => max(0, $sources->count() - self::LINKED_RECORDS_LIMIT),
+            'moreMedia'       => max(0, $media->count() - self::LINKED_RECORDS_LIMIT),
+        ]);
+    }
+
+    /**
+     * Ein Archiv (ab Stufe 55): ?xref=R1 - Name, Anschrift, Telefon, E-Mail, Webadresse, Notizen und die Quellen, die
+     * darauf verweisen (hoechstens LINKED_RECORDS_LIMIT, nach Titel), in der Form der Quellenliste.
+     */
+    public function getRepositoryAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree   = Validator::attributes($request)->tree();
+        $repo   = Registry::repositoryFactory()->make($this->xref($request), $tree);
+        $denied = $this->denyShow($repo);
+
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $comparator = Compat::comparator();
+        $sources    = Registry::container()->get(LinkedRecordService::class)->linkedSources($repo)
+            ->filter(static fn (Source $source): bool => $source->canShow())
+            ->map(fn (Source $source): array => $this->sourceSummary($source))
+            ->sort(static fn (array $a, array $b): int => $comparator($a['title'], $b['title']))
+            ->values();
+
+        return response([
+            'xref'        => $repo->xref(),
+            'name'        => $this->recordName($repo),
+            'address'     => GedcomText::firstValue($repo->gedcom(), 1, 'ADDR'),
+            'phone'       => GedcomText::firstValue($repo->gedcom(), 1, 'PHON'),
+            'email'       => GedcomText::firstValue($repo->gedcom(), 1, 'EMAIL'),
+            'www'         => GedcomText::firstValue($repo->gedcom(), 1, 'WWW'),
+            'notes'       => $repo->facts(['NOTE'])->filter(static fn (Fact $f): bool => $f->canShow())
+                ->map(fn (Fact $f): string => $f->target() instanceof Note ? $f->target()->getNote() : $this->plainLines($f->value()))
+                ->filter(static fn (string $t): bool => trim($t) !== '')->values()->all(),
+            'noteFacts'  => $this->noteFacts($repo),
+            'canEdit'     => $repo->canEdit(),
+            'url'         => $repo->url(),
+            'sources'     => $sources->take(self::LINKED_RECORDS_LIMIT)->all(),
+            'moreSources' => max(0, $sources->count() - self::LINKED_RECORDS_LIMIT),
+        ]);
+    }
+
+    /**
      * Eine Quelle vollstaendig (ab Stufe 18): ?xref=S1 - dazu Text, Notizen, Medien, Archive und wer sie zitiert:
      * Personen und Familien mit den Ereignissen, an denen der Verweis steht (hoechstens LINKED_RECORDS_LIMIT je Art).
      */
@@ -1539,6 +2374,7 @@ trait ReadActions
             'notes'        => $source->facts(['NOTE'])->filter(static fn (Fact $f): bool => $f->canShow())
                 ->map(fn (Fact $f): string => $f->target() instanceof Note ? $f->target()->getNote() : $this->plainLines($f->value()))
                 ->filter(static fn (string $t): bool => trim($t) !== '')->values()->all(),
+            'noteFacts'   => $this->noteFacts($source),
             'media'        => $this->mediaJson($source),
             'repositories' => $this->sourceRepositories($source),
             'individuals'  => $individuals->take(self::LINKED_RECORDS_LIMIT)->map(fn (Individual $i): array => $this->personShort($i) + ['facts' => $citing_facts($i)])->values()->all(),
@@ -1555,23 +2391,92 @@ trait ReadActions
     }
 
     /**
+     * Ab Stufe 66: die Notizen einer Quelle oder eines Archivs einzeln, je mit der Kennung des Fakts - damit ein Client
+     * sie ueber Fact (aendern, hinzufuegen) und DeleteFact (entfernen) schreiben kann. xref: die Kennung der gemeinsamen
+     * Notiz, null bei einer Notiz als Text. text ist der Text, wie er gespeichert ist (notes entfernt HTML und leere Notizen).
+     *
+     * @return list<array{factId:string,text:string,xref:string|null,canEdit:bool}>
+     */
+    private function noteFacts(GedcomRecord $record): array
+    {
+        return $record->facts(['NOTE'])
+            ->filter(static fn (Fact $fact): bool => $fact->canShow())
+            ->map(function (Fact $fact): array {
+                $target = $fact->target();
+                $shared = preg_match('/^@([^@]+)@$/', trim($fact->value()), $match) === 1;
+
+                return [
+                    'factId'  => $fact->id(),
+                    'text'    => $shared ? ($target instanceof Note && $target->canShow() ? $target->getNote() : '') : $fact->value(),
+                    'xref'    => $shared ? $match[1] : null,
+                    'canEdit' => $fact->canEdit(),
+                ];
+            })
+            ->values()
+            ->all();
+    }
+
+    /**
      * Beschriftete Liste der Ereignisse, die die App zum Hinzufuegen anbietet: ?type=INDI|FAM
+     * Ab Stufe 48 mit all=1: dazu alles, was webtrees an Person bzw. Familie sonst kennt (common: false, nach
+     * Bezeichnung sortiert), und bei INDI die Auswahllisten nameTypes (2 TYPE am Namen) und pedigrees (2 PEDI an der
+     * Verknuepfung zu den Eltern) - Werte und Bezeichnungen aus webtrees. Die Schalter, mit denen ein Verwalter
+     * Eintraege in den Formularen von webtrees ausblendet, gelten hier nicht: ein Client faltet die Liste selbst.
      */
     public function getTagsAction(ServerRequestInterface $request): ResponseInterface
     {
         Validator::attributes($request)->tree();
-        $type = Validator::queryParams($request)->isInArray(['INDI', 'FAM'])->string('type', 'INDI');
-        $data = [];
+        $type    = Validator::queryParams($request)->isInArray(['INDI', 'FAM'])->string('type', 'INDI');
+        $all     = Validator::queryParams($request)->string('all', '') === '1';
+        $factory = Registry::elementFactory();
+        $data    = [];
 
         foreach (self::ADDABLE_TAGS[$type] as $tag) {
             $data[] = [
                 'tag'     => $tag,
-                'label'   => $this->plain(Registry::elementFactory()->make($type . ':' . $tag)->label()),
+                'label'   => $this->plain($factory->make($type . ':' . $tag)->label()),
                 'isEvent' => in_array($tag, GedcomText::EVENT_TAGS, true),
-            ];
+            ] + ($all ? ['common' => true] : []);
         }
 
-        return response(['type' => $type, 'data' => $data]);
+        if (!$all) {
+            return response(['type' => $type, 'data' => $data]);
+        }
+
+        $more = [];
+
+        foreach (array_keys($factory->make($type)->subtags()) as $tag) {
+            $tag     = (string) $tag;
+            $element = $factory->make($type . ':' . $tag);
+
+            if (
+                in_array($tag, self::ADDABLE_TAGS[$type], true) || in_array($tag, self::TAGS_NOT_OFFERED, true)
+                || $element instanceof AbstractXrefElement || $element instanceof UnknownElement
+            ) {
+                continue;
+            }
+
+            $more[] = ['tag' => $tag, 'label' => $this->plain($element->label()), 'isEvent' => $this->emptyMeansYes($tag), 'common' => false];
+        }
+
+        usort($more, static fn (array $x, array $y): int => I18N::comparator()($x['label'], $y['label']));
+
+        $choices = static function (string $path) use ($factory): array {
+            $list = [];
+
+            foreach ($factory->make($path)->values() as $value => $label) {
+                if ((string) $value !== '') {
+                    $list[] = ['value' => (string) $value, 'label' => strip_tags((string) $label)];
+                }
+            }
+
+            return $list;
+        };
+
+        return response(['type' => $type, 'data' => [...$data, ...$more]] + ($type === 'INDI' ? [
+            'nameTypes' => $choices('INDI:NAME:TYPE'),
+            'pedigrees' => $choices('INDI:FAMC:PEDI'),
+        ] : []));
     }
 
     /**
