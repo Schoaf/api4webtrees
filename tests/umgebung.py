@@ -6,7 +6,7 @@ Einrichtungsassistent per POST, danach die webtrees-Kommandozeile. Dazu Testbaeu
 Umgebungsvariablen:
   PHP             PHP-Programm (Standard: php)
   WEBTREES_ZIP    vorhandene webtrees-ZIP statt Download
-  WEBTREES        Fassung zum Herunterladen (Standard 2.2.7, Pruefsumme siehe PRUEFSUMMEN)
+  WEBTREES        Fassung zum Herunterladen (Standard 2.2.8, Pruefsumme siehe PRUEFSUMMEN)
   DB              sqlite (Standard) oder mariadb - dann Zugang ueber DB_HOST, DB_PORT, DB_USER, DB_PASS, DB_NAME;
                   die Datenbank DB_NAME wird bei jedem Lauf geloescht und neu angelegt (siehe tests/mariadb.sh)
 """
@@ -41,6 +41,7 @@ DB_ZUGANG = {
 PRUEFSUMMEN = {
     "2.2.6": "c6b82f0269733b71de1a160a93eb32029e3467674e9bbfe3956d46a8bb04f925",
     "2.2.7": "dad9eb331760def92c8540147f20d91bed97d6d7c6bdd718d1176b8d346ce24f",
+    "2.2.8": "3f48b7c10ce083c138f5dfb2b23d988204b6e2ed6b8e14816b86510ea7279040",
 }
 
 # Konten je Rolle (webtrees: canedit none/access/edit/accept/admin). "admin" legt der Assistent an.
@@ -62,7 +63,7 @@ def _zip():
     eigene = os.environ.get("WEBTREES_ZIP")
     if eigene:
         return eigene
-    fassung = os.environ.get("WEBTREES", "2.2.7")
+    fassung = os.environ.get("WEBTREES", "2.2.8")
     ziel = os.path.join(HIER, ".cache", f"webtrees-{fassung}.zip")
     os.makedirs(os.path.dirname(ziel), exist_ok=True)
     if not os.path.isfile(ziel):
