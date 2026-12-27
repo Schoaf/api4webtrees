@@ -428,6 +428,9 @@ trait JsonBuilders
                 // details stehen sie weiter so, wie webtrees sie zeigt.
                 'cause'          => $fact->attribute('CAUS') === '' ? null : $fact->attribute('CAUS'),
                 'age'            => $fact->attribute('AGE') === '' ? null : $fact->attribute('AGE'),
+                // Ab Stufe 67: die Medien direkt am Ereignis (2 OBJE @M1@) - Urkunden-Scans an Geburt, Taufe, Heirat ...
+                // Aufbau wie die Medien an einer Fundstelle; was der Betrachter nicht sehen darf, fehlt.
+                'media'          => $this->factMediaJson($fact, $tree),
             ];
         }
 
@@ -800,6 +803,30 @@ trait JsonBuilders
         usort($keys, static fn (int $a, int $b): int => $order[$a] <=> $order[$b] ?: $a <=> $b);
 
         return array_map(static fn (int $key): array => $data[$key], $keys);
+    }
+
+    /**
+     * Ab Stufe 67: die Medien direkt an einem Ereignis (2 OBJE @M1@, GEDCOM 5.5.1 MULTIMEDIA_LINK im EVENT_DETAIL),
+     * je Datei ein Eintrag wie bei den Medien einer Fundstelle. Medien an den Fundstellen des Ereignisses (3 OBJE)
+     * stehen weiter dort.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function factMediaJson(Fact $fact, Tree $tree): array
+    {
+        $data = [];
+
+        foreach (GedcomText::subrecords("\n" . $fact->gedcom(), 2, 'OBJE') as [$obje]) {
+            if (preg_match('/^@([^@]+)@$/', trim($obje), $match) === 1) {
+                $medium = Registry::mediaFactory()->make($match[1], $tree);
+
+                if ($medium instanceof Media && $medium->canShow()) {
+                    $data = [...$data, ...$this->mediaFilesJson($medium)];
+                }
+            }
+        }
+
+        return $data;
     }
 
     /**

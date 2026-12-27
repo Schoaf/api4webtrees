@@ -400,9 +400,14 @@ ROUTEN = [
      "is uploaded: the existing media object is linked to the record – an individual, family or source –, which needs "
      "only the right to edit, not the right to upload. From level 66 the answer then has `alreadyLinked`: `true` when "
      "the record was linked to the media object before (nothing is changed, the answer is `ok` as before). "
-     "`MediaList` with `q` finds the media object.", [XREF],
-     "`multipart/form-data`: `file`, `title?`, `note?`, `type?`, `link?` – or JSON `{media: \"M5\"}`"),
-    ("post", "UnlinkMedia", True, 8, "editor", "Unlink a media object; object and file stay.", [XREF], "`{media}`"),
+     "`MediaList` with `q` finds the media object. From level 67 `factId` puts the media object on an event of the "
+     "record instead (`2 OBJE @M5@` under `1 BIRT`, `1 MARR` …) – with a file or with `media`; `link` is then "
+     "ignored. The other lines of the event stay, the answer names its new `factId`. Errors: `fact-not-found`, "
+     "`fact-locked`, `invalid-fact` for a line that is no event (`FAMS`, `CHIL`, `1 OBJE` …).", [XREF],
+     "`multipart/form-data`: `file`, `title?`, `note?`, `type?`, `link?`, `factId?` – or JSON `{media: \"M5\", factId?}`"),
+    ("post", "UnlinkMedia", True, 8, "editor", "Unlink a media object; object and file stay. From level 67 `factId` "
+     "removes the link at that event (`2 OBJE`) and leaves a link at the record itself; the answer names the new "
+     "`factId` of the event. `link-not-found` when the event has no such link.", [XREF], "`{media, factId?}`"),
     ("post", "PrimaryMedia", True, 8, "editor", "Make a linked image the main photo.", [XREF], "`{media}`"),
     ("get", "MediaObject", True, 40, "visitor",
      "One media object with its files and everyone linked to it – each visible individual with `factId` and `crop` of "
@@ -682,6 +687,10 @@ FELDER = {
     ],
     ("post", "Media"): [
         ("alreadyLinked", 66, "Only with `media`: whether the record was linked to the media object before."),
+        ("factId", 67, "Only with `factId`: the new identifier of the event the media object is on now."),
+    ],
+    ("post", "UnlinkMedia"): [
+        ("factId", 67, "Only with `factId`: the new identifier of the event."),
     ],
     ("get", "Repository"): [
         ("noteFacts", 66, "The notes of the repository one by one, as in `Source`."),
@@ -732,6 +741,9 @@ FELDER = {
          "webtrees does."),
         ("*.facts[].age", 48, "`2 AGE` as stored, e.g. `72y 3m`, `STILLBORN`; `null` where there is none – `details` "
          "still shows it the way webtrees does."),
+        ("*.facts[].media", 67, "The media objects on the event itself (`2 OBJE @M1@` under `1 BIRT`, `1 MARR` …), "
+         "one entry per file, built like `sources[].media`; empty without one. Media objects the viewer may not see "
+         "are left out. `POST Media` and `UnlinkMedia` with `factId` add and remove them."),
         ("parentFamilies[].pedigree", 48, "The relationship of this individual to these parents (`2 PEDI` at its "
          "`1 FAMC`: `BIRTH`, `ADOPTED`, `FOSTER` …), `null` where there is none."),
         F_PEDIGREE, F_BIRTH_TAG, F_DEATH_TAG,
@@ -936,6 +948,17 @@ def sammeln(u):
     for _ in range(2):
         merken("post", "Media", admin.post("Media", "testbaum", {"media": m}, xref=kind))
     merken("get", "MediaList", admin.get("MediaList", "testbaum", q="manifestbild"))
+    # Stufe 67: Medium am Ereignis - an der Geburt des Kindes und an der Heirat von F1; loesen, wieder anhaengen
+    for aktion, xref, tag in (("Individual", kind, "BIRT"), ("Family", "F1", "MARR")):
+        fid = next(f["id"] for f in admin.get(aktion, "testbaum", xref=xref).json["facts"] if f["tag"] == tag)
+        for _ in range(2):
+            am = admin.post("Media", "testbaum", {"media": m, "factId": fid}, xref=xref)
+            merken("post", "Media", am)
+            fid = am.json["factId"]
+        los = admin.post("UnlinkMedia", "testbaum", {"media": m, "factId": fid}, xref=xref)
+        merken("post", "UnlinkMedia", los)
+        admin.post("Media", "testbaum", {"media": m, "factId": los.json["factId"]}, xref=xref)
+        merken("get", aktion, admin.get(aktion, "testbaum", xref=xref))
     # Zusammenfuehren zweier Quellen: Vorschau und Zusammenfuehren (das Protokoll liest spaeter jede Rolle)
     q1 = admin.post("Source", "testbaum", {"title": "Manifestdoppel", "author": "Manifest"}).json["xref"]
     q2 = admin.post("Source", "testbaum", {"title": "Manifestdoppel", "publication": "1901", "repository": archiv.json["xref"]}).json["xref"]

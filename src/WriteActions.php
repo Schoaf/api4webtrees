@@ -14,6 +14,7 @@ use Fisharebest\Webtrees\FlashMessages;
 use Fisharebest\Webtrees\GedcomRecord;
 use Fisharebest\Webtrees\Contracts\UserInterface;
 use Fisharebest\Webtrees\Individual;
+use Fisharebest\Webtrees\Media;
 use Fisharebest\Webtrees\Registry;
 use Fisharebest\Webtrees\Tree;
 use Fisharebest\Webtrees\Services\MediaFileService;
@@ -1416,6 +1417,8 @@ trait WriteActions
     /**
      * Datei hochladen und als Medienobjekt mit einem Datensatz verknuepfen: ?xref=I123
      * multipart/form-data: file, title?, note?
+     * Ab Stufe 67: mit factId haengt das Medium am Ereignis (2 OBJE @M1@ unter 1 BIRT, 1 MARR ...) statt am Datensatz;
+     * die Antwort nennt dann die neue Kennung des Ereignisses (factId).
      */
     public function postMediaAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -1435,12 +1438,31 @@ trait WriteActions
 
         $body  = $this->body($request);
 
+        // Ab Stufe 67: factId - das Ereignis, an das das Medium kommt. Geprueft, bevor eine Datei gespeichert wird.
+        $event = null;
+        if ($this->str($body, 'factId') !== '') {
+            $event = $this->mediaEvent($record, $this->str($body, 'factId'));
+
+            if ($event instanceof ResponseInterface) {
+                return $event;
+            }
+        }
+
         // Ab Stufe 23: ein vorhandenes Medienobjekt verknuepfen statt hochzuladen - Rumpf { media: "M5" }
         $existing = $this->str($body, 'media');
         if ($existing !== '') {
             $media = Registry::mediaFactory()->make(trim($existing, '@'), $tree);
             if ($media === null || !$media->canShow()) {
                 return $this->error(404, 'media-not-found');
+            }
+            if ($event !== null) {
+                $linked = $this->eventMediaBlocks($event->gedcom(), $media->xref()) !== [];
+
+                return $this->written($record, [
+                    'media'         => $media->xref(),
+                    'alreadyLinked' => $linked,
+                    'factId'        => $linked ? $event->id() : $this->linkMediaToEvent($record, $event, $media),
+                ]);
             }
             // Ab Stufe 66: alreadyLinked sagt, ob die Verknuepfung schon bestand (dann aendert sich nichts)
             if (str_contains($record->gedcom(), "\n1 OBJE @" . $media->xref() . '@')) {
@@ -1486,6 +1508,10 @@ trait WriteActions
 
         // link=false (ab Stufe 18): nur das Medienobjekt anlegen, ohne Verknuepfung - die App haengt es danach an
         // einen Quellenverweis (Route Citation, media) oder an eine Quelle (Route Source, media).
+        if ($event !== null) {
+            return $this->written($record, ['media' => $media->xref(), 'factId' => $this->linkMediaToEvent($record, $event, $media)], 201);
+        }
+
         if (($body['link'] ?? true) !== false && $this->str($body, 'link') !== 'false') {
             $record->createFact('1 OBJE @' . $media->xref() . '@', true);
         }
@@ -1586,6 +1612,7 @@ trait WriteActions
     /**
      * Foto von einem Datensatz loesen: ?xref=I123   Rumpf: { media: "M45" }
      * Entfernt nur die Verknuepfung (1 OBJE @M45@); das Medienobjekt und die Datei bleiben, wie beim Loesen in webtrees.
+     * Ab Stufe 67: mit factId wird die Verknuepfung am Ereignis geloest (2 OBJE @M45@); die am Datensatz bleibt.
      */
     public function postUnlinkMediaAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -1597,7 +1624,29 @@ trait WriteActions
             return $denied;
         }
 
-        $links = $this->mediaLinks($record, $this->str($this->body($request), 'media'));
+        $body = $this->body($request);
+
+        if ($this->str($body, 'factId') !== '') {
+            $event = $this->mediaEvent($record, $this->str($body, 'factId'));
+
+            if ($event instanceof ResponseInterface) {
+                return $event;
+            }
+
+            $blocks = $this->eventMediaBlocks($event->gedcom(), trim($this->str($body, 'media'), '@'));
+
+            if ($blocks === []) {
+                return $this->error(404, 'link-not-found');
+            }
+
+            [$head, $all] = GedcomText::headAndBlocks($event->gedcom());
+            $gedcom       = $head . implode('', array_diff_key($all, $blocks));
+            $record->updateFact($event->id(), $gedcom, true);
+
+            return $this->written($record, ['factId' => md5($gedcom)]);
+        }
+
+        $links = $this->mediaLinks($record, $this->str($body, 'media'));
 
         if ($links === []) {
             return $this->error(404, 'link-not-found');
@@ -1738,6 +1787,45 @@ trait WriteActions
         $record->updateRecord(implode("\n", $lines), true);
 
         return $this->written($record);
+    }
+
+    /**
+     * Ab Stufe 67: das Ereignis, an dem ein Medium haengen kann - jeder Fakt, den der Benutzer aendern darf, ausser den
+     * Verknuepfungen des Datensatzes selbst (FAMS, CHIL, 1 OBJE ...), die keine Ereignisse sind.
+     */
+    private function mediaEvent(GedcomRecord $record, string $fact_id): Fact|ResponseInterface
+    {
+        $fact = $this->editableFact($record, $fact_id);
+
+        if ($fact instanceof Fact && in_array($this->shortTag($fact->tag()), GedcomText::LINK_TAGS, true)) {
+            return $this->error(400, 'invalid-fact');
+        }
+
+        return $fact;
+    }
+
+    /**
+     * Die Bloecke "2 OBJE @M45@" eines Ereignisses (samt Unterzeilen), mit ihrem Index in headAndBlocks.
+     *
+     * @return array<int,string>
+     */
+    private function eventMediaBlocks(string $gedcom, string $media_xref): array
+    {
+        return array_filter(
+            GedcomText::headAndBlocks($gedcom)[1],
+            static fn (string $block): bool => $media_xref !== '' && preg_match('/^\n2 OBJE @' . preg_quote($media_xref, '/') . '@(\n|$)/', $block) === 1,
+        );
+    }
+
+    /**
+     * Ein Medium ans Ende eines Ereignisses haengen (2 OBJE @M45@). Liefert die neue Kennung des Ereignisses.
+     */
+    private function linkMediaToEvent(GedcomRecord $record, Fact $event, Media $media): string
+    {
+        $gedcom = $event->gedcom() . "\n2 OBJE @" . $media->xref() . '@';
+        $record->updateFact($event->id(), $gedcom, true);
+
+        return md5($gedcom);
     }
 
     /**

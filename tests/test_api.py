@@ -1702,7 +1702,7 @@ class StufeZweiundfuenfzig(unittest.TestCase):
     """Alter und Verwandtschaft der Paten und Zeugen, Ereignis der Fundstelle, Notizen am Bild."""
 
     def test_stufe(self):
-        self.assertEqual(66, U.sitzung(None).get("Info").json["api"])
+        self.assertEqual(67, U.sitzung(None).get("Info").json["api"])
 
     def test_beteiligte_mit_alter_und_verwandtschaft(self):
         person = U.sitzung("admin").get("Individual", "testbaum", xref="I1").json
@@ -3800,6 +3800,140 @@ class StufeSechsundsechzig(unittest.TestCase):
             umgebung.sql("DELETE FROM wt_gedcom_setting WHERE gedcom_id = ? AND setting_name = 'SHOW_GEDCOM_RECORD'", self.baum())
         for x in (p, leer, n, q):
             self.assertTrue(a.post("DeleteRecord", "testbaum", {}, xref=x).json["ok"])
+
+
+class StufeSiebenundsechzig(unittest.TestCase):
+    """Stufe 67 (app4webtrees#126): Medien direkt am Ereignis (2 OBJE @M1@) lesen, anhaengen, hochladen und loesen."""
+
+    def baum(self):
+        return umgebung.sql("SELECT gedcom_id FROM wt_gedcom WHERE gedcom_name = 'testbaum'")[0][0]
+
+    def ged(self, xref, tabelle="wt_individuals", k="i"):
+        return umgebung.sql(f"SELECT {k}_gedcom FROM {tabelle} WHERE {k}_id = ? AND {k}_file = ?", xref, self.baum())[0][0]
+
+    def person(self, s):
+        a = s.post("AddIndividual", "testbaum", {"relation": "none", "given": "Sieben", "surname": "Stufe", "sex": "F",
+                                                 "dead": True, "birthDate": "3 MAR 1850", "birthPlace": "Musterdorf"})
+        self.assertEqual(True, a.json["ok"], a)
+        return a.json["xref"]
+
+    def fakt(self, s, xref, tag, aktion="Individual"):
+        return next(f for f in s.get(aktion, "testbaum", xref=xref).json["facts"] if f["tag"] == tag)
+
+    def hochladen(self, s, xref, **felder):
+        rumpf, art = manifest.multipart({"title": "Urkunde Siebenundsechzig"} | felder, ("urkunde.png", manifest.PNG, "image/png"))
+        req = urllib.request.Request(s.url("/module/_api4webtrees_/Media/testbaum", xref=xref), data=rumpf, method="POST")
+        req.add_header("Content-Type", art)
+        req.add_header("X-CSRF-TOKEN", s.csrf)
+        return s._senden(req)
+
+    def test_medium_am_ereignis_der_person(self):
+        a = U.sitzung("admin")
+        p = self.person(a)
+        geburt = self.fakt(a, p, "BIRT")
+        self.assertEqual([], geburt["media"])
+        # Hochladen direkt ans Ereignis: 2 OBJE unter 1 BIRT, keine Verknuepfung am Datensatz
+        oben = self.hochladen(a, p, factId=geburt["id"])
+        self.assertEqual((201, True), (oben.status, oben.json["ok"]), oben)
+        m = oben.json["media"]
+        geburt = self.fakt(a, p, "BIRT")
+        self.assertEqual(oben.json["factId"], geburt["id"])
+        self.assertEqual([m], [e["xref"] for e in geburt["media"]])
+        eintrag = geburt["media"][0]
+        self.assertEqual(("Urkunde Siebenundsechzig", True, "image/png"), (eintrag["title"], eintrag["isImage"], eintrag["mime"]))
+        self.assertTrue(eintrag["thumb"] and eintrag["file"])
+        text = self.ged(p)
+        self.assertIn(f"\n2 OBJE @{m}@", text)
+        self.assertNotIn(f"\n1 OBJE @{m}@", text)
+        self.assertEqual([], a.get("Individual", "testbaum", xref=p).json["media"])
+        self.assertEqual(("3 MAR 1850", "Musterdorf"), (geburt["date"]["gedcom"], geburt["place"]["name"]))
+        # Dasselbe Medium noch einmal: alreadyLinked, nichts aendert sich
+        noch = a.post("Media", "testbaum", {"media": m, "factId": geburt["id"]}, xref=p).json
+        self.assertEqual((True, True, geburt["id"]), (noch["ok"], noch["alreadyLinked"], noch["factId"]), noch)
+        self.assertEqual(1, self.ged(p).count(f"2 OBJE @{m}@"))
+        # Ereignis aendern (Datum, dann Ereignisart): das Medium bleibt stehen
+        self.assertEqual(True, a.post("Fact", "testbaum", {"factId": geburt["id"], "tag": "BIRT", "date": "4 MAR 1850", "place": "Musterdorf"}, xref=p).json["ok"])
+        geburt = self.fakt(a, p, "BIRT")
+        self.assertEqual(("4 MAR 1850", [m]), (geburt["date"]["gedcom"], [e["xref"] for e in geburt["media"]]))
+        self.assertEqual(True, a.post("Fact", "testbaum", {"factId": geburt["id"], "tag": "CHR"}, xref=p).json["ok"])
+        taufe = self.fakt(a, p, "CHR")
+        self.assertEqual([m], [e["xref"] for e in taufe["media"]])
+        # Ein zweites, vorhandenes Medium dazu; dann das erste loesen - das zweite und das Ereignis bleiben
+        m2 = self.hochladen(a, p, link="false").json["media"]
+        zwei = a.post("Media", "testbaum", {"media": m2, "factId": taufe["id"]}, xref=p).json
+        self.assertEqual((True, False), (zwei["ok"], zwei["alreadyLinked"]), zwei)
+        self.assertEqual([m, m2], [e["xref"] for e in self.fakt(a, p, "CHR")["media"]])
+        los = a.post("UnlinkMedia", "testbaum", {"media": m, "factId": zwei["factId"]}, xref=p).json
+        self.assertEqual(True, los["ok"], los)
+        taufe = self.fakt(a, p, "CHR")
+        self.assertEqual((los["factId"], [m2], "4 MAR 1850"), (taufe["id"], [e["xref"] for e in taufe["media"]], taufe["date"]["gedcom"]))
+        self.assertEqual("link-not-found", a.post("UnlinkMedia", "testbaum", {"media": m, "factId": taufe["id"]}, xref=p).json["error"])
+        # Das Medienobjekt selbst bleibt
+        self.assertEqual(m, a.get("MediaObject", "testbaum", xref=m).json["xref"])
+
+    def test_fehler_und_verknuepfung_am_datensatz(self):
+        a = U.sitzung("admin")
+        p = self.person(a)
+        geburt = self.fakt(a, p, "BIRT")
+        m = self.hochladen(a, p).json["media"]                      # am Datensatz (1 OBJE)
+        self.assertEqual("fact-not-found", a.post("Media", "testbaum", {"media": m, "factId": "gibtesnicht"}, xref=p).json["error"])
+        self.assertEqual("fact-not-found", self.hochladen(a, p, factId="gibtesnicht").json["error"])
+        self.assertEqual("media-not-found", a.post("Media", "testbaum", {"media": "M999", "factId": geburt["id"]}, xref=p).json["error"])
+        # Die Verknuepfung des Datensatzes ist kein Ereignis
+        link = a.get("Individual", "testbaum", xref=p).json["media"][0]["factId"]
+        self.assertEqual("invalid-fact", a.post("Media", "testbaum", {"media": m, "factId": link}, xref=p).json["error"])
+        self.assertEqual("invalid-fact", a.post("UnlinkMedia", "testbaum", {"media": m, "factId": link}, xref=p).json["error"])
+        # Dasselbe Medium am Datensatz und am Ereignis: Loesen mit factId nimmt nur das am Ereignis, ohne nur das am Datensatz
+        am = a.post("Media", "testbaum", {"media": m, "factId": geburt["id"]}, xref=p).json
+        self.assertEqual(False, am["alreadyLinked"], am)
+        self.assertEqual(True, a.post("UnlinkMedia", "testbaum", {"media": m, "factId": am["factId"]}, xref=p).json["ok"])
+        text = self.ged(p)
+        self.assertEqual((1, 0), (text.count(f"1 OBJE @{m}@"), text.count(f"2 OBJE @{m}@")))
+        geburt = self.fakt(a, p, "BIRT")
+        am = a.post("Media", "testbaum", {"media": m, "factId": geburt["id"]}, xref=p).json
+        self.assertEqual(True, a.post("UnlinkMedia", "testbaum", {"media": m}, xref=p).json["ok"])
+        text = self.ged(p)
+        self.assertEqual((0, 1), (text.count(f"1 OBJE @{m}@"), text.count(f"2 OBJE @{m}@")))
+        # Ohne Anmeldung und als Mitglied: kein Schreiben
+        for wer in (None, "mitglied"):
+            for aktion in ("Media", "UnlinkMedia"):
+                antwort = U.sitzung(wer).post(aktion, "testbaum", {"media": m, "factId": am["factId"]}, xref=p)
+                self.assertNotEqual(True, (antwort.json or {}).get("ok"), (wer, aktion, antwort))
+        self.assertEqual(text, self.ged(p))
+
+    def test_medium_am_ereignis_der_familie(self):
+        a = U.sitzung("admin")
+        heirat = self.fakt(a, "F2", "MARR", "Family")
+        m = self.hochladen(a, "F2", link="false").json["media"]
+        am = a.post("Media", "testbaum", {"media": m, "factId": heirat["id"]}, xref="F2").json
+        self.assertEqual((True, False), (am["ok"], am["alreadyLinked"]), am)
+        neu = self.fakt(a, "F2", "MARR", "Family")
+        self.assertEqual((am["factId"], [m]), (neu["id"], [e["xref"] for e in neu["media"]]))
+        self.assertEqual((heirat["date"], heirat["place"]), (neu["date"], neu["place"]))
+        self.assertIn(f"\n2 OBJE @{m}@", self.ged("F2", "wt_families", "f"))
+        los = a.post("UnlinkMedia", "testbaum", {"media": m, "factId": neu["id"]}, xref="F2").json
+        self.assertEqual(True, los["ok"], los)
+        self.assertEqual([], self.fakt(a, "F2", "MARR", "Family")["media"])
+
+    def test_verborgenes_medium_fehlt(self):
+        """Ein Medium, das der Betrachter nicht sehen darf (1 RESN confidential: nur Verwalter), fehlt am Ereignis."""
+        a = U.sitzung("admin")
+        p = self.person(a)
+        m = self.hochladen(a, p, factId=self.fakt(a, p, "BIRT")["id"]).json["media"]
+        for wer in (None, "mitglied", "admin"):
+            s = U.sitzung(wer)
+            antwort = s.get("Individual", "testbaum", xref=p)
+            if antwort.status == 200:
+                self.assertEqual([m], [e["xref"] for e in self.fakt(s, p, "BIRT")["media"]], wer)
+        umgebung.sql("UPDATE wt_media SET m_gedcom = m_gedcom || char(10) || '1 RESN confidential' WHERE m_id = ? AND m_file = ?", m, self.baum())
+        self.assertEqual([m], [e["xref"] for e in self.fakt(a, p, "BIRT")["media"]])
+        gesehen = 0
+        for wer in (None, "mitglied", "bearbeiter"):
+            s = U.sitzung(wer)
+            if s.get("Individual", "testbaum", xref=p).status == 200:
+                gesehen += 1
+                self.assertEqual([], self.fakt(s, p, "BIRT")["media"], wer)
+        self.assertGreater(gesehen, 0)
 
 
 if __name__ == "__main__":

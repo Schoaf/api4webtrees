@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.48.0 – 2026-12-27
+**Level 67 – media objects on an event.**
+A field. Every event of an individual or a family has `media`: the media objects linked to the event itself
+(`2 OBJE @M1@` under `1 BIRT`, `1 MARR` …), as other programs write them and webtrees shows them at the event. Until now
+only the media objects of the record and of a citation came out. One entry per file, built like the media of a
+citation; what the viewer may not see is left out.
+Writing. `POST Media` with `factId` puts an uploaded file or an existing media object (`media`) on that event instead
+of the record, `POST UnlinkMedia` with `factId` removes it there. Both answer the new `factId` of the event. Changing
+an event with `POST Fact` keeps its media objects, as before.
+Tested with webtrees 2.2.8 (SQLite and MariaDB); 2.2.8 or later is recommended, it closes security issues in webtrees.
+
 ## 1.47.1 – 2026-12-26
 **Fixes, no new level.**
 Fact details: a continuation line directly under a fact (`1 NOTE text` followed by `2 CONT …`) belongs to the value, which
