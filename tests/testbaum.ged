@@ -177,6 +177,17 @@
 1 NOTE Digitalisat im Archiv
 1 REPO @R1@
 2 CALN KB 12
+1 DATA
+2 EVEN BAPM, MARR
+3 DATE FROM 1790 TO 1830
+3 PLAC Offenbach
+2 AGNC Pfarramt Offenbach
+1 DATA
+2 RESN confidential
+2 EVEN BURI
+3 PLAC Markerkonfidenzort
+2 AGNC Markerkonfidenz-Pfarramt
+2 NOTE Markerkonfidenz-Datennotiz
 0 @S2@ SOUR
 1 TITL Markerkonfidenz-Quelle
 1 RESN confidential

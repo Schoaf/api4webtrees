@@ -1260,6 +1260,76 @@ trait JsonBuilders
     }
 
     /**
+     * Ab Stufe 68: der Abschnitt "Daten" einer Quelle (1 DATA) - was sie verzeichnet: je "2 EVEN" die Ereignisarten mit
+     * Zeitraum (3 DATE) und Ort (3 PLAC), dazu die Behoerde (2 AGNC) und die Notizen (2 NOTE, nur zum Lesen).
+     * Mehrere "1 DATA" (laut GEDCOM unzulaessig, kommt vor) werden zusammengefasst; ohne DATA ist alles leer.
+     *
+     * @return array{events:list<array<string,mixed>>,agency:string,notes:list<string>}
+     */
+    private function sourceData(Source $source): array
+    {
+        $tree   = $source->tree();
+        $events = [];
+        $agency = '';
+        $notes  = [];
+
+        foreach ($source->facts(['DATA']) as $fact) {
+            if (!$fact->canShow()) {
+                continue;
+            }
+
+            $gedcom = $fact->gedcom();
+
+            foreach (GedcomText::subrecords($gedcom, 2, 'EVEN') as [$value, $sub]) {
+                $types = [];
+
+                foreach (GedcomText::eventTypes($value) as $tag) {
+                    $label = $tag;
+
+                    foreach (['INDI', 'FAM'] as $record_type) {
+                        $element = Registry::elementFactory()->make($record_type . ':' . $tag);
+
+                        if (!$element instanceof UnknownElement) {
+                            $label = $this->plain($element->label());
+                            break;
+                        }
+                    }
+
+                    $types[] = ['tag' => $tag, 'label' => $label];
+                }
+
+                $date = trim(GedcomText::subrecords($sub, 3, 'DATE')[0][0] ?? '');
+
+                $events[] = [
+                    'types' => $types,
+                    'date'  => $date === '' ? null : $this->dateJson(new Date($date), $date),
+                    'place' => trim(GedcomText::subrecords($sub, 3, 'PLAC')[0][0] ?? ''),
+                ];
+            }
+
+            if ($agency === '') {
+                $agnc   = GedcomText::subrecords($gedcom, 2, 'AGNC')[0] ?? null;
+                $agency = $agnc === null ? '' : trim(GedcomText::withContinuations($agnc[0], $agnc[1], 2));
+            }
+
+            foreach (GedcomText::subrecords($gedcom, 2, 'NOTE') as [$value, $sub]) {
+                if (preg_match('/^@([^@]+)@$/', trim($value), $match) === 1) {
+                    $note = Registry::noteFactory()->make($match[1], $tree);
+                    $text = $note instanceof Note && $note->canShow() ? $note->getNote() : '';
+                } else {
+                    $text = GedcomText::withContinuations($value, $sub, 2);
+                }
+
+                if (trim($text) !== '') {
+                    $notes[] = $text;
+                }
+            }
+        }
+
+        return ['events' => $events, 'agency' => $agency, 'notes' => $notes];
+    }
+
+    /**
      * Archive einer Quelle (1 REPO @R1@ mit 2 CALN), nur sichtbare.
      *
      * @return array<int,array{xref:string,name:string,callNumber:string}>

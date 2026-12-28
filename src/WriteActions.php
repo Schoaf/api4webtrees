@@ -44,6 +44,7 @@ use function explode;
 use function implode;
 use function in_array;
 use function is_array;
+use function is_string;
 use function preg_match;
 use function preg_quote;
 use function preg_replace;
@@ -740,6 +741,17 @@ trait WriteActions
             $body['repository'] = $repo;
         }
 
+        // Ab Stufe 68: data - was die Quelle verzeichnet (1 DATA mit 2 EVEN, 3 DATE, 3 PLAC und 2 AGNC)
+        if (array_key_exists('data', $body)) {
+            $data = $this->sourceDataInput($body['data']);
+
+            if (is_string($data)) {
+                return $this->error(400, $data);
+            }
+
+            $body['data'] = $data;
+        }
+
         if ($xref === '') {
             if (!Auth::isEditor($tree)) {
                 return $this->error(403, 'not-editable');
@@ -761,7 +773,16 @@ trait WriteActions
             return $denied;
         }
 
-        $source->updateRecord($this->sourceGedcom($source->gedcom(), $body), true);
+        // Ein Abschnitt DATA, den der Benutzer nicht sieht oder nicht aendern darf (2 RESN), bleibt, wie er ist
+        $kept = [];
+
+        foreach ($source->facts(['DATA'], false, Auth::PRIV_HIDE) as $fact) {
+            if (!$fact->canShow() || !$fact->canEdit()) {
+                $kept[] = $fact->gedcom();
+            }
+        }
+
+        $source->updateRecord($this->sourceGedcom($source->gedcom(), $body, $kept), true);
 
         return $this->written($source, ['xref' => $source->xref()]);
     }
@@ -771,8 +792,9 @@ trait WriteActions
      * Notiz-Datensaetze, unbekannte Zeilen) bleibt.
      *
      * @param array<string,mixed> $body
+     * @param list<string>        $kept_data Abschnitte "1 DATA", die data nicht anfasst
      */
-    private function sourceGedcom(string $existing, array $body): string
+    private function sourceGedcom(string $existing, array $body, array $kept_data = []): string
     {
         [$head, $rest] = array_pad(explode("\n", $existing, 2), 2, '');
         $rest = $rest === '' ? '' : "\n" . $rest;
@@ -814,7 +836,101 @@ trait WriteActions
             $rest = GedcomText::replaceMediaLinks($rest, 1, $body['media']);
         }
 
+        if (is_array($body['data'] ?? null)) {
+            $rest = GedcomText::replaceSourceData($rest, $body['data']['events'], $body['data']['agency'], $kept_data);
+        }
+
         return $head . $rest;
+    }
+
+    /**
+     * Das Feld data von POST Source pruefen und in GEDCOM-Werte bringen. events und agency sind null, wenn sie nicht
+     * gesendet wurden (bleiben dann). Je Ereignis: types als Liste von Kennungen oder der gelesenen Objekte {tag, label}
+     * (auch als Text "BAPM, MARR"), date als GEDCOM-Text oder das gelesene Datumsobjekt (gedcom), place als Text.
+     * Ein Eintrag ganz ohne Angaben entfaellt. Liefert den Fehlercode, wenn etwas nicht stimmt.
+     *
+     * @return array{events:list<array{types:string,date:string,place:string}>|null,agency:string|null}|string
+     */
+    private function sourceDataInput(mixed $data): array|string
+    {
+        if (!is_array($data)) {
+            return 'invalid-value';
+        }
+
+        $events = null;
+        $agency = null;
+
+        if (array_key_exists('events', $data)) {
+            if (!is_array($data['events'])) {
+                return 'invalid-value';
+            }
+
+            $events = [];
+
+            foreach ($data['events'] as $event) {
+                if (!is_array($event)) {
+                    return 'invalid-value';
+                }
+
+                $types = $event['types'] ?? [];
+                $tags  = [];
+
+                foreach (is_array($types) ? $types : [$types] as $type) {
+                    $type = is_array($type) ? ($type['tag'] ?? '') : $type;
+
+                    if (!is_string($type)) {
+                        return 'invalid-value';
+                    }
+
+                    foreach (GedcomText::eventTypes($type) as $tag) {
+                        if (preg_match('/^[A-Z0-9_]+$/', $tag) !== 1) {
+                            return 'invalid-value';
+                        }
+
+                        if (!in_array($tag, $tags, true)) {
+                            $tags[] = $tag;
+                        }
+                    }
+                }
+
+                $date  = $event['date'] ?? '';
+                $date  = is_array($date) ? ($date['gedcom'] ?? '') : $date;
+                $place = $event['place'] ?? '';
+
+                if (!is_string($date ?? '') || !is_string($place ?? '')) {
+                    return 'invalid-value';
+                }
+
+                $date  = GedcomText::date((string) $date);
+                $place = GedcomText::line((string) $place);
+
+                if ($date !== '' && !GedcomText::dateIsValid($date)) {
+                    return 'invalid-date';
+                }
+
+                if (GedcomText::looksLikePointer($place)) {
+                    return 'invalid-value';
+                }
+
+                if ($tags !== [] || $date !== '' || $place !== '') {
+                    $events[] = ['types' => implode(',', $tags), 'date' => $date, 'place' => $place];
+                }
+            }
+        }
+
+        if (array_key_exists('agency', $data)) {
+            if (!is_string($data['agency'] ?? '')) {
+                return 'invalid-value';
+            }
+
+            $agency = GedcomText::line((string) $data['agency']);
+
+            if (GedcomText::looksLikePointer($agency)) {
+                return 'invalid-value';
+            }
+        }
+
+        return ['events' => $events, 'agency' => $agency];
     }
 
     /**

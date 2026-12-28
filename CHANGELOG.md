@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+**Level 68 – what a source records.**
+A field. `GET Source` has `data`: the section `1 DATA` of the source record – per `2 EVEN` line the kinds of events
+(`types`, tag and label), the period (`date`) and the place (`place`), the responsible agency (`agency`) and the notes
+under `DATA` (`notes`, read only). For a parish register: which entries, which years, which parish, which office.
+Until now the section was kept when a source was saved, but not shown.
+Writing. `POST Source` takes the same field: `events` replaces the `EVEN` lines, `agency` the `AGNC` line; what is not
+sent stays, and `1 DATA` goes when nothing is left under it. Notes and unknown lines under `DATA` are kept, and so are
+the lines under a place (`_GOV`, `_LOC` …) as long as that place is still in the list.
+
 ## 1.48.0 – 2026-12-27
 **Level 67 – media objects on an event.**
 A field. Every event of an individual or a family has `media`: the media objects linked to the event itself

@@ -972,7 +972,8 @@ class StufeDreissig(unittest.TestCase):
         # Besucher: die vertrauliche Quelle S2 und der Lebende I3 werden nicht gefunden
         g = U.sitzung()
         self.assertEqual([], g.get("Search", "testbaum", q=KONFIDENZ, **{"in": "individuals,families,sources,notes"}).json["sources"])
-        self.assertEqual(["S2"], [x["xref"] for x in s.get("Search", "testbaum", q=KONFIDENZ, **{"in": "sources"}).json["sources"]])
+        # S1 traegt das Wort im vertraulichen Abschnitt DATA (Stufe 68), S2 im Titel
+        self.assertEqual(["S1", "S2"], [x["xref"] for x in s.get("Search", "testbaum", q=KONFIDENZ, **{"in": "sources"}).json["sources"]])
         self.assertEqual([], g.get("Search", "testbaum", q=LEBEND).json["individuals"])
         self.assertEqual(["I3"], [p["xref"] for p in s.get("Search", "testbaum", q=LEBEND).json["individuals"]])
         # ... und stehen fuer Besucher im Suchprotokoll des Kerns
@@ -1702,7 +1703,7 @@ class StufeZweiundfuenfzig(unittest.TestCase):
     """Alter und Verwandtschaft der Paten und Zeugen, Ereignis der Fundstelle, Notizen am Bild."""
 
     def test_stufe(self):
-        self.assertEqual(67, U.sitzung(None).get("Info").json["api"])
+        self.assertEqual(68, U.sitzung(None).get("Info").json["api"])
 
     def test_beteiligte_mit_alter_und_verwandtschaft(self):
         person = U.sitzung("admin").get("Individual", "testbaum", xref="I1").json
@@ -3934,6 +3935,174 @@ class StufeSiebenundsechzig(unittest.TestCase):
                 gesehen += 1
                 self.assertEqual([], self.fakt(s, p, "BIRT")["media"], wer)
         self.assertGreater(gesehen, 0)
+
+
+class StufeAchtundsechzig(unittest.TestCase):
+    """Stufe 68 (app4webtrees#101): der Abschnitt "Daten" der Quelle (1 DATA mit 2 EVEN, 3 DATE, 3 PLAC, 2 AGNC) als
+    Feld data an GET Source und POST Source."""
+
+    DATEN = ("1 DATA\n2 EVEN BAPM, MARR, BURI\n3 DATE FROM 1700 TO 1750\n3 PLAC Créquy, Pas-de-Calais, France\n4 _GOV CREQUYJO00AA\n"
+             "4 _LOC @L1@\n3 _FREMD unter dem ersten\n2 EVEN MARR\n3 DATE FROM 1720 TO 1760\n3 PLAC Fruges, Pas-de-Calais, France\n"
+             "4 _GOV FRUGESJO00AB\n2 EVEN deat _xyz\n3 PLAC Torcy, Pas-de-Calais, France\n4 _GOV TORCYJO00AC\n3 _FREMD unter dem dritten\n"
+             "2 AGNC Paroisse de Créquy\n2 NOTE Lücken 1712–1714\n3 CONT zweite Zeile\n2 NOTE @N1@\n2 _FREMD unter DATA")
+
+    def quelle(self, s, daten=None):
+        xref = s.post("Source", "testbaum", {"title": "Registre Créquy", "author": "Curé"}).json["xref"]
+        if daten is not None:
+            a = s.post("Gedcom", "testbaum", {"gedcom": f"0 @{xref}@ SOUR\n1 TITL Registre Créquy\n1 AUTH Curé\n{daten}\n1 NOTE am Ende"}, xref=xref)
+            self.assertEqual(True, a.json["ok"], a)
+        return xref
+
+    def ged(self, xref):
+        baum = umgebung.sql("SELECT gedcom_id FROM wt_gedcom WHERE gedcom_name = 'testbaum'")[0][0]
+        return umgebung.sql("SELECT s_gedcom FROM wt_sources WHERE s_id = ? AND s_file = ?", xref, baum)[0][0]
+
+    def daten(self, xref):
+        """Die Zeilen des Abschnitts DATA, wie sie gespeichert sind."""
+        zeilen, drin = [], False
+        for zeile in self.ged(xref).split("\n"):
+            drin = zeile.startswith("1 DATA") or (drin and not zeile.startswith(("0 ", "1 ")))
+            if drin:
+                zeilen.append(zeile)
+        return zeilen
+
+    def test_lesen(self):
+        s = U.sitzung("admin")
+        leer = s.get("Source", "testbaum", xref=self.quelle(s)).json["data"]
+        self.assertEqual({"events": [], "agency": "", "notes": []}, leer)
+        d = s.get("Source", "testbaum", xref=self.quelle(s, self.DATEN)).json["data"]
+        self.assertEqual([["BAPM", "MARR", "BURI"], ["MARR"], ["DEAT", "_XYZ"]], [[t["tag"] for t in e["types"]] for e in d["events"]])
+        for e in d["events"]:
+            for t in e["types"]:
+                # Beschriftung aus webtrees; eine unbekannte Kennung erscheint als sie selbst
+                self.assertEqual(t["tag"] == "_XYZ", t["label"] == t["tag"], t)
+        self.assertEqual([("FROM 1700 TO 1750", 1725), ("FROM 1720 TO 1760", 1740), None],
+                         [e["date"] and (e["date"]["gedcom"], e["date"]["year"]) for e in d["events"]])
+        self.assertNotEqual("", d["events"][0]["date"]["text"])
+        self.assertEqual(["Créquy, Pas-de-Calais, France", "Fruges, Pas-de-Calais, France", "Torcy, Pas-de-Calais, France"], [e["place"] for e in d["events"]])
+        self.assertEqual("Paroisse de Créquy", d["agency"])
+        self.assertEqual("Lücken 1712–1714\nzweite Zeile", d["notes"][0])
+        # Die Notiz unter DATA steht nicht bei den Notizen der Quelle (dort nur 1 NOTE)
+        q = s.get("Source", "testbaum", xref=self.quelle(s, self.DATEN)).json
+        self.assertEqual(["am Ende"], q["notes"])
+        self.assertEqual(["am Ende"], [n["text"] for n in q["noteFacts"]])
+        # Liste und Suche tragen das Feld nicht
+        self.assertNotIn("data", s.get("Sources", "testbaum").json["sources"][0])
+        # Testbaum: S1 mit sichtbarem Abschnitt und einem vertraulichen (2 RESN confidential)
+        s1 = U.sitzung("bearbeiter").get("Source", "testbaum", xref="S1").json["data"]
+        self.assertEqual((["BAPM", "MARR"], "FROM 1790 TO 1830", "Offenbach", "Pfarramt Offenbach", []),
+                         ([t["tag"] for t in s1["events"][0]["types"]], s1["events"][0]["date"]["gedcom"], s1["events"][0]["place"], s1["agency"], s1["notes"]))
+        self.assertEqual(1, len(s1["events"]))
+        self.assertEqual(2, len(U.sitzung("verwalter").get("Source", "testbaum", xref="S1").json["data"]["events"]))
+
+    def test_ereignisarten_in_tags(self):
+        """Die 44 Ereignisarten, die webtrees fuer 2 EVEN anbietet (EventsRecorded), stehen in Tags mit all=1 - bis auf
+        SSN, das Tags nicht fuehrt (Stand Stufe 68; die Beschriftung kommt dann nur aus data.events[].types[].label)."""
+        s = U.sitzung("admin")
+        person = "ADOP BAPM BARM BASM BIRT BLES BURI CAST CHR CENS CHRA CONF CREM DEAT DSCR EDUC EMIG FCOM GRAD IDNO IMMI NATI NATU NCHI NMR OCCU ORDN PROB PROP RELI RESI RETI SSN TITL WILL"
+        familie = "ANUL DIV DIVF ENGA MARB MARC MARL MARS MARR"
+        for art, kennungen in (("INDI", person), ("FAM", familie)):
+            tags = {t["tag"] for t in s.get("Tags", "testbaum", type=art, all=1).json["data"]}
+            self.assertEqual(["SSN"] if art == "INDI" else [], sorted(set(kennungen.split()) - tags), art)
+
+    def test_hin_und_zurueck(self):
+        """Lesen, einen Zeitraum aendern, speichern: alles Uebrige steht unveraendert im GEDCOM."""
+        s = U.sitzung("admin")
+        x = self.quelle(s, self.DATEN)
+        vorher = self.daten(x)
+        self.assertEqual(self.DATEN.split("\n"), vorher)
+        d = s.get("Source", "testbaum", xref=x).json["data"]
+        # Gelesenes unveraendert zurueck (Objekte {tag, label} und das Datumsobjekt): nur die Schreibweise der Kennungen aendert sich
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": d}, xref=x).json["ok"])
+        gleich = [z.replace("2 EVEN BAPM, MARR, BURI", "2 EVEN BAPM,MARR,BURI").replace("2 EVEN deat _xyz", "2 EVEN DEAT,_XYZ") for z in vorher]
+        self.assertEqual(sorted(gleich), sorted(self.daten(x)))
+        # Wie der Dialog: Kennungen und GEDCOM-Datum, ein Zeitraum geaendert
+        events = [{"types": [t["tag"] for t in e["types"]], "date": e["date"]["gedcom"] if e["date"] else "", "place": e["place"]} for e in d["events"]]
+        events[1]["date"] = "from 1725 to 1765"
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": events, "agency": d["agency"]}}, xref=x).json["ok"])
+        self.assertEqual(sorted(z.replace("3 DATE FROM 1720 TO 1760", "3 DATE FROM 1725 TO 1765") for z in gleich), sorted(self.daten(x)))
+        self.assertEqual("FROM 1725 TO 1765", s.get("Source", "testbaum", xref=x).json["data"]["events"][1]["date"]["gedcom"])
+        # Der Rest der Quelle bleibt; ohne data aendert sich an DATA nichts
+        stand = self.daten(x)
+        self.assertEqual(True, s.post("Source", "testbaum", {"author": "Curé de Créquy"}, xref=x).json["ok"])
+        self.assertEqual(stand, self.daten(x))
+        self.assertIn("1 NOTE am Ende", self.ged(x))
+        # Nur agency gesendet: die Ereignisse bleiben; nur events gesendet: die Behoerde bleibt
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"agency": "Mairie de Créquy"}}, xref=x).json["ok"])
+        self.assertEqual([z.replace("2 AGNC Paroisse de Créquy", "2 AGNC Mairie de Créquy") for z in stand], self.daten(x))
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": events}}, xref=x).json["ok"])
+        self.assertIn("2 AGNC Mairie de Créquy", self.daten(x))
+
+    def test_block_in_der_mitte_geloescht(self):
+        """Der mittlere Block faellt weg, die Orte der uebrigen bleiben: deren Zeilen unter PLAC (_GOV, _LOC) und ihre
+        unbekannten Zeilen bleiben, weil die Zuordnung ueber den Ortstext laeuft, nicht nur ueber die Position."""
+        s = U.sitzung("admin")
+        x = self.quelle(s, self.DATEN)
+        d = s.get("Source", "testbaum", xref=x).json["data"]
+        events = [{"types": [t["tag"] for t in e["types"]], "date": e["date"]["gedcom"] if e["date"] else "", "place": e["place"]} for e in d["events"]]
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": [events[0], events[2]]}}, xref=x).json["ok"])
+        self.assertEqual(["1 DATA", "2 EVEN BAPM,MARR,BURI", "3 DATE FROM 1700 TO 1750", "3 PLAC Créquy, Pas-de-Calais, France", "4 _GOV CREQUYJO00AA",
+                          "4 _LOC @L1@", "3 _FREMD unter dem ersten", "2 EVEN DEAT,_XYZ", "3 PLAC Torcy, Pas-de-Calais, France", "4 _GOV TORCYJO00AC",
+                          "3 _FREMD unter dem dritten", "2 AGNC Paroisse de Créquy", "2 NOTE Lücken 1712–1714", "3 CONT zweite Zeile", "2 NOTE @N1@",
+                          "2 _FREMD unter DATA"], self.daten(x))
+        # Ort geaendert: die Zeilen unter dem alten Ort gehoeren zu diesem und fallen weg, das Unbekannte am Block bleibt
+        events[0]["place"] = "Créquy"
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": [events[0], events[2]]}}, xref=x).json["ok"])
+        self.assertEqual(["2 EVEN BAPM,MARR,BURI", "3 DATE FROM 1700 TO 1750", "3 PLAC Créquy", "3 _FREMD unter dem ersten", "2 EVEN DEAT,_XYZ"], self.daten(x)[1:6])
+        self.assertIn("4 _GOV TORCYJO00AC", self.daten(x))
+        # Reihenfolge getauscht und ein neuer Block: jeder Ort behaelt seine Zeilen
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": [events[2], {"types": ["BIRT"], "place": "Neu"}, events[0]]}}, xref=x).json["ok"])
+        self.assertEqual(["2 EVEN DEAT,_XYZ", "3 PLAC Torcy, Pas-de-Calais, France", "4 _GOV TORCYJO00AC", "3 _FREMD unter dem dritten", "2 EVEN BIRT", "3 PLAC Neu",
+                          "2 EVEN BAPM,MARR,BURI", "3 DATE FROM 1700 TO 1750", "3 PLAC Créquy", "3 _FREMD unter dem ersten", "2 AGNC Paroisse de Créquy"], self.daten(x)[1:12])
+
+    def test_entfernen_und_anlegen(self):
+        s = U.sitzung("admin")
+        x = self.quelle(s, self.DATEN)
+        # Leere Liste und leere Behoerde entfernen EVEN und AGNC; Notizen und Unbekanntes halten DATA
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": [], "agency": ""}}, xref=x).json["ok"])
+        self.assertEqual(["1 DATA", "2 NOTE Lücken 1712–1714", "3 CONT zweite Zeile", "2 NOTE @N1@", "2 _FREMD unter DATA"], self.daten(x))
+        # Bleibt nichts unter DATA, faellt die Zeile weg
+        y = self.quelle(s, "1 DATA\n2 EVEN BIRT\n3 PLAC Créquy\n2 AGNC Paroisse")
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": [], "agency": ""}}, xref=y).json["ok"])
+        self.assertEqual([], self.daten(y))
+        self.assertIn("1 NOTE am Ende", self.ged(y))
+        # Auf einer Quelle ohne DATA anlegen - auch gleich beim Anlegen der Quelle
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"events": [{"types": ["bapm", "MARR"], "date": "from 1800 to 1850", "place": " Créquy "},
+                                                                              {"types": [], "date": "", "place": ""}], "agency": "Paroisse"}}, xref=y).json["ok"])
+        self.assertEqual(["1 DATA", "2 EVEN BAPM,MARR", "3 DATE FROM 1800 TO 1850", "3 PLAC Créquy", "2 AGNC Paroisse"], self.daten(y))
+        z = s.post("Source", "testbaum", {"title": "Neu mit Daten", "data": {"events": [{"types": "BIRT, DEAT"}], "agency": "Standesamt"}}).json["xref"]
+        self.assertEqual(["1 DATA", "2 EVEN BIRT,DEAT", "2 AGNC Standesamt"], self.daten(z))
+        self.assertEqual(["BIRT", "DEAT"], [t["tag"] for t in s.get("Source", "testbaum", xref=z).json["data"]["events"][0]["types"]])
+
+    def test_fehler_und_rechte(self):
+        s = U.sitzung("admin")
+        x = self.quelle(s, self.DATEN)
+        stand = self.daten(x)
+        for falsch, fehler in (({"data": "x"}, "invalid-value"), ({"data": {"events": "x"}}, "invalid-value"), ({"data": {"events": ["x"]}}, "invalid-value"),
+                               ({"data": {"events": [{"types": ["BI RT;"]}]}}, "invalid-value"), ({"data": {"events": [{"types": ["@I1@"]}]}}, "invalid-value"),
+                               ({"data": {"events": [{"types": ["BIRT"], "place": "@I1@"}]}}, "invalid-value"), ({"data": {"agency": "@R1@"}}, "invalid-value"),
+                               ({"data": {"agency": 5}}, "invalid-value"), ({"data": {"events": [{"types": ["BIRT"], "date": "irgendwann"}]}}, "invalid-date")):
+            self.assertEqual(fehler, s.post("Source", "testbaum", falsch, xref=x).json.get("error"), falsch)
+        # Zeilenumbruch schleust keine Zeile ein
+        self.assertEqual(True, s.post("Source", "testbaum", {"data": {"agency": "Paroisse\n1 RESN locked"}}, xref=x).json["ok"])
+        self.assertIn("2 AGNC Paroisse 1 RESN locked", self.daten(x))
+        self.assertEqual(len(stand), len(self.daten(x)))
+        self.assertEqual("not-editable", U.sitzung("mitglied").post("Source", "testbaum", {"data": {"agency": "x"}}, xref=x).json["error"])
+
+    def test_vertraulicher_abschnitt_bleibt(self):
+        """Den vertraulichen Abschnitt DATA von S1 sieht der Bearbeiter nicht - und er schreibt nicht hinein."""
+        b = U.sitzung("bearbeiter")
+        baum = umgebung.sql("SELECT gedcom_id FROM wt_gedcom WHERE gedcom_name = 'testbaum'")[0][0]
+        self.assertNotIn(KONFIDENZ, b.get("Source", "testbaum", xref="S1").text)
+        self.assertIn(KONFIDENZ, U.sitzung("verwalter").get("Source", "testbaum", xref="S1").text)
+        try:
+            self.assertEqual(True, b.post("Source", "testbaum", {"data": {"events": [], "agency": "Dekanat Offenbach"}}, xref="S1").json["ok"])
+            neu = umgebung.sql("SELECT new_gedcom FROM wt_change WHERE xref = 'S1' AND gedcom_id = ? AND status = 'pending' ORDER BY change_id DESC", baum)[0][0]
+            self.assertIn("1 DATA\n2 AGNC Dekanat Offenbach", neu)
+            self.assertIn("1 DATA\n2 RESN confidential\n2 EVEN BURI\n3 PLAC Markerkonfidenzort\n2 AGNC Markerkonfidenz-Pfarramt\n2 NOTE Markerkonfidenz-Datennotiz", neu)
+            self.assertNotIn("2 EVEN BAPM", neu)
+        finally:
+            umgebung.sql("DELETE FROM wt_change WHERE xref = 'S1' AND gedcom_id = ? AND status = 'pending'", baum)
 
 
 if __name__ == "__main__":

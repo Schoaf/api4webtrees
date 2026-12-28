@@ -110,7 +110,8 @@ ROUTEN = [
      [P("xref", "Repository identifier, e.g. `R1`", pflicht=True)], None),
     ("get", "Source", True, 18, "visitor",
      "One source with text, notes, media, repositories and who cites it: individuals and families with the facts "
-     "that carry the citation (at most 1000 each; `moreIndividuals`, `moreFamilies`).",
+     "that carry the citation (at most 1000 each; `moreIndividuals`, `moreFamilies`). From level 68 `data` tells what "
+     "the source records (`1 DATA`): kinds of events, period, place and the responsible agency.",
      [P("xref", "Source identifier, e.g. `S12`", pflicht=True)], None),
     ("get", "Repositories", True, 18, "visitor", "All repositories (archives) the viewer may see, with address and how many sources refer to them.", [], None),
     ("get", "MediaList", True, 2, "visitor", "All media objects, newest first, 60 per page, with up to three linked names. "
@@ -341,8 +342,18 @@ ROUTEN = [
      [XREF], "`{factId, linked?: [{xref, role: godparent|witness|other, rela?, note?}], free?: [{text, role: godparent|witness}], convertLevel1?}`"),
     ("post", "Source", True, 18, "editor",
      "Create a source (no `xref`, `title` required) or change one (`xref`). Only the parts named in the body are "
-     "replaced; media, further repositories and unknown lines are kept. Media are added with the route Media and `xref` of the source.",
-     [P("xref", "Source identifier when changing, e.g. `S12`")], "`{title?, author?, publication?, abbreviation?, text?, note?, repository?: \"R1\" | \"\", callNumber?}`"),
+     "replaced; media, further repositories and unknown lines are kept. Media are added with the route Media and `xref` of the source. "
+     "From level 68 `data` writes what the source records (`1 DATA`), the field `GET Source` returns: `events` replaces "
+     "the `2 EVEN` lines with their period and place, `agency` the `2 AGNC` line; a part that is not sent stays, an "
+     "empty list or an empty text removes it, and `1 DATA` goes when nothing is left under it. `types` are tags "
+     "(`[\"BAPM\", \"MARR\"]`) or the objects as read, `date` is GEDCOM text (`FROM 1700 TO 1750`) or the date object as "
+     "read. Kept: the notes under `DATA` (`2 NOTE`), unknown lines under `DATA` and under an `EVEN`, and the lines "
+     "under a place (`4 _GOV`, `4 _LOC` …) as long as the text of that place is in the new list – matched by the "
+     "place, first at the same position, so removing or moving an entry does not lose them; a changed place drops "
+     "them. A `DATA` section the user cannot see or change (`2 RESN`) is left alone. The edit form of webtrees "
+     "offers 44 kinds of events (`app/Elements/EventsRecorded.php`); other tags are stored and shown, but webtrees "
+     "drops them when the line is edited there. Errors: `invalid-value`, `invalid-date`.",
+     [P("xref", "Source identifier when changing, e.g. `S12`")], "`{title?, author?, publication?, abbreviation?, text?, note?, repository?: \"R1\" | \"\", callNumber?, data?: {events?: [{types: [\"BAPM\"], date?, place?}], agency?}}`"),
     ("post", "Repository", True, 18, "editor", "Create a repository (no `xref`) or change one (`xref`). From level 63 "
      "also `address` (may have several lines), `phone`, `email` and `www`, the fields `GET Repository` returns: sent = "
      "set, `\"\"` = remove the line, left out or `null` = untouched. `name` is required when creating; when changing "
@@ -674,6 +685,18 @@ FELDER = {
         ("noteFacts", 66, "The notes of the source one by one, each with `factId` (for `Fact` and `DeleteFact`), "
          "`text` as stored (line breaks as `\\n`), `xref` – the identifier of a shared note, `null` for a note written "
          "as text – and `canEdit`. `notes` stays the list of texts."),
+        ("data", 68, "What the source records (`1 DATA`), always present; without `DATA` the lists and `agency` are empty. "
+         "Several `1 DATA` sections are put together; one the viewer may not see is left out. `POST Source` writes "
+         "`events` and `agency`. Not in `Sources` and `Search`."),
+        ("data.events", 68, "One entry per `2 EVEN` line: `types`, `date` and `place`."),
+        ("data.events[].types", 68, "The kinds of events of the line (`2 EVEN BAPM, MARR`) as `{tag, label}`, the label "
+         "from webtrees in the language of the request; a tag webtrees does not know is its own label."),
+        ("data.events[].date", 68, "The period (`3 DATE FROM 1700 TO 1750`) as a date like everywhere, with `gedcom`; "
+         "`null` without one. As for every period, `year` is the middle of it and `jd` its first day."),
+        ("data.events[].place", 68, "The place (`3 PLAC`) as text, empty without one."),
+        ("data.agency", 68, "The responsible agency (`2 AGNC`), empty without one."),
+        ("data.notes", 68, "The notes under `DATA` (`2 NOTE`) as texts, the text of a shared note when the viewer may "
+         "see it. Read only; they are not in `notes` and `noteFacts`, and writing keeps them."),
     ],
     ("get", "MediaList"): [
         ("query", 66, "The search text, only when `q` was sent."),
@@ -933,6 +956,12 @@ def sammeln(u):
     quelle = admin.post("Source", "testbaum", {"title": "Manifestquelle", "author": "Manifest", "repository": archiv.json["xref"], "callNumber": "M 1"})
     merken("post", "Source", quelle)
     merken("post", "Source", admin.post("Source", "testbaum", {"publication": "Manifeststadt, 1900"}, xref=quelle.json["xref"]))
+    # Stufe 68: was die Quelle verzeichnet (1 DATA)
+    merken("post", "Source", admin.post("Source", "testbaum", {"data": {"events": [
+        {"types": ["BAPM", "MARR"], "date": "FROM 1700 TO 1750", "place": "Manifeststadt"}, {"types": ["BURI"]}], "agency": "Pfarramt Manifeststadt"}},
+        xref=quelle.json["xref"]))
+    admin.post("Gedcom", "testbaum", {"gedcom": admin.get("Gedcom", "testbaum", xref=quelle.json["xref"]).json["gedcom"].replace(
+        "\n2 AGNC", "\n2 NOTE Manifest: Lücken 1712–1714\n2 AGNC")}, xref=quelle.json["xref"])
     # Stufe 66: gemeinsame Notiz, Notizen an Quelle und Archiv mit Fakt-Kennung, Datensatz roh, vorhandenes Bild
     notiz = admin.post("Note", "testbaum", {"text": "Manifestnotiz\nzweite Zeile"})
     merken("post", "Note", notiz)
