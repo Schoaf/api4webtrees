@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.49.0 – 2026-12-28
 **Level 68 – what a source records.**
 A field. `GET Source` has `data`: the section `1 DATA` of the source record – per `2 EVEN` line the kinds of events
 (`types`, tag and label), the period (`date`) and the place (`place`), the responsible agency (`agency`) and the notes
