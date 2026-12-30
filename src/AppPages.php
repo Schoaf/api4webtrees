@@ -98,6 +98,8 @@ trait AppPages
             'apps'         => $apps,
             'icons'        => $this->iconUrls($apps),
             'hint_role'    => $this->getPreference(self::HINT_ROLE_SETTING),
+            'legal_imprint' => $this->getPreference(self::LEGAL_IMPRINT_SETTING),
+            'legal_privacy' => $this->getPreference(self::LEGAL_PRIVACY_SETTING),
             'device_names' => self::deviceNames(),
             'version'      => $this->customModuleVersion(),
             'api'          => self::API_VERSION,
@@ -144,6 +146,18 @@ trait AppPages
         // Wer Hinweis und Fusszeilen-Link sieht; Unbekanntes faellt auf "alle" zurueck.
         $role = Validator::parsedBody($request)->string('hint_role', '');
         $this->setPreference(self::HINT_ROLE_SETTING, in_array($role, self::HINT_ROLES, true) ? $role : '');
+
+        // Ab Stufe 70: Adressen von Impressum und Datenschutzerklaerung. Leer loescht; was keine vollstaendige
+        // http(s)-Adresse ist, wird nicht uebernommen - der alte Wert bleibt.
+        foreach ([self::LEGAL_IMPRINT_SETTING => 'legal_imprint', self::LEGAL_PRIVACY_SETTING => 'legal_privacy'] as $setting => $field) {
+            $value = trim(Validator::parsedBody($request)->string($field, ''));
+
+            if ($value === '' || self::legalUrl($value) !== '') {
+                $this->setPreference($setting, $value);
+            } else {
+                FlashMessages::addMessage(I18N::translate('Die Adresse „%s“ wurde nicht übernommen: Sie muss vollständig sein und mit http:// oder https:// beginnen.', e($value)), 'danger');
+            }
+        }
 
         FlashMessages::addMessage(I18N::translate('Die Einstellungen wurden gespeichert.'), 'success');
 

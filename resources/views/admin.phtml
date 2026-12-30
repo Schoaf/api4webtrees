@@ -12,6 +12,8 @@ use Fisharebest\Webtrees\I18N;
  * @var string                                                                  $download_qr
  * @var list<array<string,mixed>>                                               $apps          aus src/Apps.php, je App 'enabled'
  * @var string                                                                  $hint_role     wer Hinweis und Fusszeilen-Link sieht ('' = alle)
+ * @var string                                                                  $legal_imprint Adresse des Impressums ('' = keine)
+ * @var string                                                                  $legal_privacy Adresse der Datenschutzerklaerung ('' = keine)
  * @var array<string,string>                                                    $icons         App-Kennung => Logo (nur Apps mit Logo)
  * @var array<string,string>                                                    $device_names  android => "Android-Handy und -Tablet" ...
  * @var string                                                                  $version
@@ -119,6 +121,17 @@ $new = 'Fisharebest\\Webtrees\\Http\\Controllers\\';
         </select>
     </div>
     <p class="text-muted small" style="max-width: 50rem;"><?= I18N::translate('Angemeldete Benutzer sehen oben einen Hinweis auf die App für ihr Gerät, bis sie die App verbunden oder den Hinweis weggeklickt haben, und in der Fußzeile einen Link zur Seite „App“. Die Rolle gilt je Stammbaum. Die Seite „App“ selbst bleibt erreichbar, die Links je Stammbaum stehen oben; wer die Apps nutzen darf, regeln die Rechte in webtrees.') ?></p>
+
+    <h2 class="h4 mt-4"><?= I18N::translate('Impressum und Datenschutzerklärung') ?></h2>
+    <p style="max-width: 50rem;"><?= I18N::translate('In einer App gibt es die Fußzeile dieser Website nicht. Damit Benutzer das Impressum und die Datenschutzerklärung der Website auch dort finden, hier die Adressen der Seiten eintragen – sie dürfen auch außerhalb von webtrees liegen, etwa auf der Website des Vereins. Beide Felder sind freiwillig. Die Datenschutzseite von webtrees und die Seiten von Modulen, die ihre rechtlichen Seiten melden, gibt die Schnittstelle von selbst weiter.') ?></p>
+    <div class="mb-2" style="max-width: 50rem;">
+        <label class="form-label" for="legal_imprint"><?= I18N::translate('Adresse des Impressums') ?></label>
+        <input class="form-control" type="url" name="legal_imprint" id="legal_imprint" value="<?= e($legal_imprint) ?>" placeholder="https://" maxlength="2000">
+    </div>
+    <div class="mb-3" style="max-width: 50rem;">
+        <label class="form-label" for="legal_privacy"><?= I18N::translate('Adresse der Datenschutzerklärung') ?></label>
+        <input class="form-control" type="url" name="legal_privacy" id="legal_privacy" value="<?= e($legal_privacy) ?>" placeholder="https://" maxlength="2000">
+    </div>
 
     <button type="submit" class="btn btn-primary mb-4"><?= I18N::translate('Speichern') ?></button>
 </form>
