@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.50.0 – 2026-12-30
 **Level 70 – legal pages of the website.**
 An app has no footer, so the legal notice and the privacy policy of the website could not be reached from it.
 `GET Info` now has `legalLinks`: one entry per page with `types` (`imprint`, `privacy`, `terms` …), `title` and `url`,

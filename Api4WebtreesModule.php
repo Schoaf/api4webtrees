@@ -294,7 +294,7 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
 
     public function customModuleVersion(): string
     {
-        return '1.49.0';
+        return '1.50.0';
     }
 
     public function customModuleLatestVersionUrl(): string
