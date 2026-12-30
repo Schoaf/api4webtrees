@@ -2928,11 +2928,24 @@ class Schreiben(unittest.TestCase):
             self._rechtsseiten_speichern("", "")
         self.assertEqual(kern, seiten())
 
-        # Sind alle Stammbaeume privat, kaeme ein Gast an die Seite von webtrees nicht heran: sie fehlt ihm, Angemeldeten nicht
+        # Die App oeffnet die Adresse im Browser, und der ist nicht angemeldet: auch ein angemeldetes Mitglied bekommt
+        # eine Adresse, die ein Gast oeffnen kann - mit dem oeffentlichen Baum, nicht mit einem privaten.
+        mitglied = seiten(U.sitzung("mitglied"))
+        self.assertEqual(kern, mitglied)
         umgebung.sql("UPDATE wt_gedcom SET private=1 WHERE gedcom_name = 'testbaum'")
+        umgebung.sql("UPDATE wt_gedcom SET private=0 WHERE gedcom_name = 'gedcoml'")
+        try:
+            anders = seiten(U.sitzung("mitglied"))
+            self.assertIn("gedcoml", anders[0]["url"])
+            self.assertEqual(200, U.sitzung()._senden(urllib.request.Request(anders[0]["url"])).status)
+            # ... waehrend die Adresse mit dem privaten Baum einen Gast nur zur Anmeldung fuehrte
+            self.assertNotEqual(200, U.sitzung()._senden(urllib.request.Request(kern[0]["url"])).status)
+        finally:
+            umgebung.sql("UPDATE wt_gedcom SET private=1 WHERE gedcom_name = 'gedcoml'")
+        # Sind alle Stammbaeume privat, kaeme der Browser an die Seite von webtrees nicht heran: sie fehlt, auch Angemeldeten
         try:
             self.assertEqual([], seiten())
-            self.assertEqual(["privacy"], seiten(U.sitzung("mitglied"))[0]["types"])
+            self.assertEqual([], seiten(U.sitzung("mitglied")))
         finally:
             umgebung.sql("UPDATE wt_gedcom SET private=0 WHERE gedcom_name = 'testbaum'")
         self.assertEqual(kern, seiten())

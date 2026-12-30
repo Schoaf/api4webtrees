@@ -98,6 +98,7 @@ use function is_callable;
 use function is_string;
 use function json_encode;
 use function max;
+use function method_exists;
 use function mb_stripos;
 use function min;
 use function ob_get_clean;
@@ -876,8 +877,9 @@ trait ReadActions
      * 2. was eingeschaltete Module ueber eine oeffentliche Methode legalLinks() melden - Format und Regeln nach
      *    hartenthaler/hh_legal_notice#177 (Anstoss: Schoaf/webtrees-mobile#11): je Eintrag types, title, url.
      *    Ein Modul, das eine Ausnahme wirft, und einzelne ungueltige Eintraege werden uebergangen,
-     * 3. die Datenschutzseite von webtrees selbst (Modul privacy-policy), wenn sie fuer diesen Benutzer in einem
-     *    Stammbaum eingeschaltet ist - ihre Adresse braucht einen Baum, genommen wird der erste, den er sehen darf.
+     * 3. die Datenschutzseite von webtrees selbst (Modul privacy-policy), wenn sie fuer Besucher in einem oeffentlichen
+     *    Stammbaum eingeschaltet ist - ihre Adresse braucht einen Baum, und der Browser, der sie oeffnet, ist nicht
+     *    angemeldet. Sind alle Baeume privat, fehlt sie: webtrees zeigt sie dort selbst erst nach der Anmeldung.
      * Dieselbe Adresse erscheint nur einmal; ihre Arten werden zusammengelegt.
      *
      * @return list<array{types:list<string>,title:string,url:string}>
@@ -941,7 +943,12 @@ trait ReadActions
 
         if ($core instanceof ModuleFooterInterface) {
             foreach (Registry::container()->get(TreeService::class)->all() as $tree) {
-                if (Compat::levelValue($core->accessLevel($tree, ModuleFooterInterface::class)) >= Compat::levelValue(Auth::accessLevel($tree, $user))) {
+                // Die App oeffnet die Adresse im Browser, und der ist nicht angemeldet: es zaehlt, was ein Besucher sieht,
+                // nicht der Benutzer der App. Ein privater Baum fuehrte ihn nur zur Anmeldeseite.
+                $private  = method_exists($tree, 'private') ? $tree->private() : $tree->getPreference('REQUIRE_AUTHENTICATION') === '1';
+                $imported = method_exists($tree, 'imported') ? $tree->imported() : $tree->getPreference('imported') === '1';
+
+                if (!$private && $imported && Compat::levelValue($core->accessLevel($tree, ModuleFooterInterface::class)) >= Compat::levelValue(Compat::visitor())) {
                     $all = ['module' => $core->name(), 'action' => 'Page', 'tree' => $tree->name()];
 
                     try {
