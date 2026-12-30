@@ -2,8 +2,10 @@
 
 ## Unreleased
 **Level n – `POST MediaRotate`:** turns the image of a media object by 90°, 180° or 270° clockwise – for a photo taken the
-wrong way round. GEDCOM has no rotation, so the file is overwritten with the turned image; the crop of every link to it turns
-along, so each marked frame stays on the same face. Nothing is turned while a link with a crop can't be changed by the user.
+wrong way round. GEDCOM has no rotation, so the turned image is saved under a new file name and the media object points
+to it; the crop of every link to it turns along, so each marked frame stays on the same face. Both go through pending
+changes: rejected, the old image and its frames stay. A JPEG keeps its EXIF data, with the orientation set upright. Nothing
+is turned while a link with a crop can't be changed by the user.
 
 ## 1.47.0 – 2026-12-15
 **Level 66 – shared notes can be written, sources and repositories merged, a record replaced as GEDCOM text.**

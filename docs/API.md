@@ -894,7 +894,7 @@ The main photo of an individual as a square thumbnail of their crop (`2 CROP` at
 
 ### `POST MediaRotate/{tree}`
 
-Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurns` 1–3). The file is overwritten with the turned image – GEDCOM has no rotation – and the crop (`2 CROP`) of every link to it turns along, so each marked frame stays on the same face; `turnedCrops` counts them. Needs the right to upload media. Errors `invalid-turns`, `not-an-image`, `upload-not-allowed`, `crop-locked` (a link with a crop the user may not change – nothing is turned).
+Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurns` 1–3). GEDCOM has no rotation, so the turned image is saved under a new file name (`file`) and the media object's `FILE` line points to it; the crop (`2 CROP`) of every link to it turns along, so each marked frame stays on the same face – `turnedCrops` counts them. Both go through pending changes like any edit (`pending`): rejected, the old image and its frames stay; accepted, the old file is left for the administrator's “unused media files” page. The image is encoded again (JPEG loses a little quality); a JPEG keeps its EXIF data, with the orientation set upright. Needs the right to upload media. Errors `invalid-turns`, `not-an-image`, `upload-not-allowed`, `crop-locked` (a link with a crop the user may not change – nothing is turned).
 
 | parameter | | |
 |---|---|---|
@@ -902,7 +902,7 @@ Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurn
 
 Body: `{quarterTurns: 1 | 2 | 3}`
 
-Answer fields: `ok`, `pending`, `turnedCrops`, `xref` – full schema in openapi.json.
+Answer fields: `file`, `ok`, `pending`, `turnedCrops`, `xref` – full schema in openapi.json.
 
 ### `POST MediaCrop/{tree}`
 

@@ -63,6 +63,10 @@ use function strtolower;
 use function strtoupper;
 use function substr;
 use function trim;
+use function substr_replace;
+use function ord;
+use function unpack;
+use function pack;
 
 /**
  * Schreibende JSON-Endpunkte (POST). Jeder POST laeuft durch die CSRF-Pruefung von webtrees (Header X-CSRF-TOKEN
@@ -1632,9 +1636,11 @@ trait WriteActions
 
     /**
      * Bild eines Medienobjekts im Uhrzeigersinn drehen: ?xref=M45   Rumpf: { quarterTurns: 1 | 2 | 3 }
-     * Die Datei wird gedreht ueberschrieben (GEDCOM kennt keine Drehung); die Ausschnitte (2 CROP) aller Verweise auf
-     * das Medium drehen mit, damit jeder Rahmen auf demselben Gesicht bleibt. Ist ein Verweis mit Ausschnitt fuer den
-     * Benutzer nicht aenderbar, wird nichts gedreht (crop-locked).
+     * GEDCOM kennt keine Drehung: das gedrehte Bild kommt unter einem neuen Dateinamen dazu, und die Zeile FILE des
+     * Medienobjekts zeigt darauf. Diese Aenderung und die mitgedrehten Ausschnitte (2 CROP) aller Verweise laufen ueber die
+     * ausstehenden Aenderungen - wird abgelehnt, bleibt das alte Bild samt Rahmen; die alte Datei raeumt die Verwaltung
+     * (nicht verwendete Mediendateien) weg. Ist ein Verweis mit Ausschnitt fuer den Benutzer nicht aenderbar, wird nichts
+     * gedreht (crop-locked). JPEG behaelt seine EXIF-Daten, mit aufrechter Ausrichtung.
      */
     public function postMediaRotateAction(ServerRequestInterface $request): ResponseInterface
     {
@@ -1679,19 +1685,32 @@ trait WriteActions
             }
         }
 
+        $file_fact = $media->facts(['FILE'])->first(static fn (Fact $fact): bool => $fact->id() === $media_file->factId());
+
+        if (!$file_fact instanceof Fact || !$file_fact->canEdit()) {
+            return $this->error(403, 'not-editable');
+        }
+
         $filesystem = $tree->mediaFilesystem();
         $path       = $media_file->filename();
 
         try {
-            $manager = extension_loaded('imagick') ? new ImageManager(new ImagickDriver()) : new ImageManager(new GdDriver());
+            $manager  = extension_loaded('imagick') ? new ImageManager(new ImagickDriver()) : new ImageManager(new GdDriver());
+            $original = $filesystem->read($path);
             // Intervention dreht gegen den Uhrzeigersinn; die Ausrichtung der Kamera (EXIF) wendet es beim Lesen an.
-            $image  = $manager->read($filesystem->readStream($path));
-            $width  = $image->width();
-            $height = $image->height();
-            $filesystem->write($path, $image->rotate(-90 * $turns)->encodeByMediaType($media_file->mimeType(), quality: 90)->toString());
+            $image   = $manager->read($original);
+            $width   = $image->width();
+            $height  = $image->height();
+            $turned  = $image->rotate(-90 * $turns)->encodeByMediaType($media_file->mimeType(), quality: 90)->toString();
+            $new     = self::turnedFilename($path, static fn (string $name): bool => $filesystem->fileExists($name));
+            $filesystem->write($new, self::withExif($turned, $original));
         } catch (Throwable) {
             return $this->error(400, 'not-an-image');
         }
+
+        $file_lines = explode("\n", $file_fact->gedcom());
+        $file_lines[0] = '1 FILE ' . $new;
+        $media->updateFact($file_fact->id(), implode("\n", $file_lines), true);
 
         foreach ($cropped as [$record, $link]) {
             $crop  = self::cropJson($link->gedcom()) ?? [];
@@ -1705,7 +1724,121 @@ trait WriteActions
             $record->updateFact($link->id(), substr($gedcom, 1), true);
         }
 
-        return $this->written($media, ['turnedCrops' => count($cropped)]);
+        return $this->written($media, ['turnedCrops' => count($cropped), 'file' => $new]);
+    }
+
+    /**
+     * Freier Dateiname fuer ein gedrehtes Bild: foto.jpg -> foto-turned.jpg, belegt -> foto-turned-2.jpg ...
+     * Ein schon gedrehtes Bild bekommt keinen zweiten Zusatz (foto-turned.jpg -> foto-turned-2.jpg).
+     *
+     * @param callable(string):bool $exists
+     */
+    public static function turnedFilename(string $path, callable $exists): string
+    {
+        preg_match('/^(.*?)(?:-turned(?:-\d+)?)?(\.[^.\/]*)?$/s', $path, $parts);
+        $stem      = $parts[1];
+        $extension = $parts[2] ?? '';
+
+        for ($n = 1; ; $n++) {
+            $name = $stem . '-turned' . ($n === 1 ? '' : '-' . $n) . $extension;
+
+            if (!$exists($name)) {
+                return $name;
+            }
+        }
+    }
+
+    /**
+     * Die EXIF-Daten (APP1) des urspruenglichen JPEG in das gedrehte uebernehmen - mit Ausrichtung 1 (aufrecht), sonst
+     * drehten Betrachter das schon gedrehte Bild noch einmal; das Vorschaubild darin (IFD1) zeigt noch die alte Lage
+     * und faellt weg. Andere Formate und Bilder ohne EXIF bleiben, wie sie sind.
+     */
+    public static function withExif(string $turned, string $original): string
+    {
+        $exif = self::jpegExif($original);
+
+        if ($exif === null || !str_starts_with($turned, "\xFF\xD8")) {
+            return $turned;
+        }
+
+        $tiff  = substr($exif, 10);
+        $big   = str_starts_with($tiff, 'MM');
+        $short = static fn (int $at): int => unpack($big ? 'n' : 'v', substr($tiff, $at, 2))[1];
+        $long  = static fn (int $at): int => unpack($big ? 'N' : 'V', substr($tiff, $at, 4))[1];
+        $ifd   = $long(4);
+        $count = $short($ifd);
+
+        for ($i = 0; $i < $count; $i++) {
+            $entry = $ifd + 2 + 12 * $i;
+
+            if ($short($entry) === 0x0112) {
+                $tiff = substr_replace($tiff, pack($big ? 'n' : 'v', 1), $entry + 8, 2);
+            }
+        }
+
+        $next = $ifd + 2 + 12 * $count;
+
+        if (strlen($tiff) >= $next + 4) {
+            $tiff = substr_replace($tiff, "\0\0\0\0", $next, 4);
+        }
+
+        $segment = "\xFF\xE1" . pack('n', strlen($tiff) + 8) . "Exif\0\0" . $tiff;
+
+        // Ein EXIF, das der Treiber schon mitgeschrieben hat, wird ersetzt.
+        $rest = self::jpegWithoutExif(substr($turned, 2));
+
+        return "\xFF\xD8" . $segment . $rest;
+    }
+
+    /**
+     * Das EXIF-Segment (APP1 "Exif") eines JPEG samt Kopf, oder null.
+     */
+    private static function jpegExif(string $jpeg): ?string
+    {
+        if (!str_starts_with($jpeg, "\xFF\xD8")) {
+            return null;
+        }
+
+        for ($at = 2; $at + 4 <= strlen($jpeg) && $jpeg[$at] === "\xFF"; $at += 2 + $length) {
+            $marker = ord($jpeg[$at + 1]);
+            $length = unpack('n', substr($jpeg, $at + 2, 2))[1];
+
+            if ($marker === 0xE1 && substr($jpeg, $at + 4, 6) === "Exif\0\0" && $length >= 16) {
+                $tiff = substr($jpeg, $at + 10, $length - 8);
+
+                return in_array(substr($tiff, 0, 2), ['II', 'MM'], true) ? substr($jpeg, $at, $length + 2) : null;
+            }
+
+            if ($marker === 0xDA) {
+                break;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Die Segmente eines JPEG nach SOI ohne EXIF-Segmente.
+     */
+    private static function jpegWithoutExif(string $segments): string
+    {
+        $kept = '';
+
+        for ($at = 0; $at + 4 <= strlen($segments) && $segments[$at] === "\xFF"; $at += 2 + $length) {
+            $marker = ord($segments[$at + 1]);
+
+            if ($marker === 0xDA) {
+                break;
+            }
+
+            $length = unpack('n', substr($segments, $at + 2, 2))[1];
+
+            if ($marker !== 0xE1 || substr($segments, $at + 4, 6) !== "Exif\0\0") {
+                $kept .= substr($segments, $at, $length + 2);
+            }
+        }
+
+        return $kept . substr($segments, $at);
     }
 
     /**
