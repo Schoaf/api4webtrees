@@ -435,12 +435,12 @@ ROUTEN = [
      "value gives 200. A small crop is enlarged to the size asked for.",
      [XREF, P("crop", "Changes with the crop, so caches never show an old part"),
       P("size", "Edge length in pixels: `200`, `400` or `800` (level 66)", "integer")], None),
-    ("post", "MediaRotate", True, "n", "editor",
+    ("post", "MediaRotate", True, 69, "editor",
      "Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurns` 1–3). GEDCOM has no rotation, so the "
      "turned image is saved under a new file name (`file`) and the media object's `FILE` line points to it; the crop "
      "(`2 CROP`) of every link to it turns along, so each marked frame stays on the same face – `turnedCrops` counts them. "
-     "Both go through pending changes like any edit (`pending`): rejected, the old image and its frames stay; accepted, the "
-     "old file is left for the administrator's “unused media files” page. The image is encoded again (JPEG loses a little "
+     "Both go through pending changes like any edit (`pending`): rejected, the old image and its frames stay and "
+     "the turned file is left over; accepted, the old file is. The administrator's “unused media files” page removes either. The image is encoded again (JPEG loses a little "
      "quality); a JPEG keeps its EXIF data, with the orientation set upright. Needs the right to upload media. Errors "
      "`invalid-turns`, `not-an-image`, `upload-not-allowed`, `crop-locked` (a link with a crop the user may not change – "
      "nothing is turned).",

@@ -1712,7 +1712,7 @@ class StufeZweiundfuenfzig(unittest.TestCase):
     """Alter und Verwandtschaft der Paten und Zeugen, Ereignis der Fundstelle, Notizen am Bild."""
 
     def test_stufe(self):
-        self.assertEqual(68, U.sitzung(None).get("Info").json["api"])
+        self.assertEqual(69, U.sitzung(None).get("Info").json["api"])
 
     def test_beteiligte_mit_alter_und_verwandtschaft(self):
         person = U.sitzung("admin").get("Individual", "testbaum", xref="I1").json
@@ -2198,7 +2198,7 @@ class Ausschnitt(unittest.TestCase):
         return s._senden(req).json["media"]
 
     def test_drehen_wartet(self):
-        """Stufe n: ohne automatische Freigabe warten neue Datei und Rahmen zusammen; abgelehnt bleibt beides wie vorher."""
+        """Stufe 69: ohne automatische Freigabe warten neue Datei und Rahmen zusammen; abgelehnt bleibt beides wie vorher."""
         s = U.sitzung("admin")
         m = self.hochladen(s, "testbaum", "I1", self.rot_blau())
         s.post("MediaCrop", "testbaum", {"media": m, "crop": {"top": 0, "left": 0, "height": 60, "width": 50}}, xref="I1")
@@ -2214,7 +2214,7 @@ class Ausschnitt(unittest.TestCase):
         s.post("UnlinkMedia", "testbaum", {"media": m}, xref="I1")
 
     def test_drehen(self):
-        """Stufe n: Bild drehen - die Datei dreht sich, die Ausschnitte aller Verweise drehen mit."""
+        """Stufe 69: Bild drehen - die Datei dreht sich, die Ausschnitte aller Verweise drehen mit."""
         s = U.sitzung("admin")
         m = self.hochladen(s, "gedcoml", "I2", self.rot_blau())
         # Rahmen um die linke (rote) Haelfte
@@ -2243,7 +2243,7 @@ class Ausschnitt(unittest.TestCase):
         s.post("UnlinkMedia", "gedcoml", {"media": m}, xref="I2")
 
     def test_dateiname_gedreht(self):
-        """Stufe n: das gedrehte Bild bekommt einen freien Namen, ohne den Zusatz zu stapeln."""
+        """Stufe 69: das gedrehte Bild bekommt einen freien Namen, ohne den Zusatz zu stapeln."""
         code = (f"require '{umgebung.MODUL}/src/WriteActions.php'; final class T {{ use \\Api4Webtrees\\WriteActions; }} "
                 "$belegt = ['a/foto-turned.jpg']; $f = fn ($n) => in_array($n, $belegt, true); "
                 "echo json_encode([T::turnedFilename('a/foto.jpg', $f), T::turnedFilename('a/foto-turned.jpg', $f), "
@@ -2252,7 +2252,7 @@ class Ausschnitt(unittest.TestCase):
         self.assertEqual(["a/foto-turned-2.jpg", "a/foto-turned-2.jpg", "a/foto-turned-2.jpg", "scan-turned"], namen)
 
     def test_exif_bleibt(self):
-        """Stufe n: das gedrehte JPEG behaelt die EXIF-Daten des alten, mit Ausrichtung 1 und ohne altes Vorschaubild."""
+        """Stufe 69: das gedrehte JPEG behaelt die EXIF-Daten des alten, mit Ausrichtung 1 und ohne altes Vorschaubild."""
         import base64
         import struct
         jpeg = base64.b64decode(subprocess.run(
@@ -2281,7 +2281,7 @@ class Ausschnitt(unittest.TestCase):
         self.assertEqual(jpeg, roh)
 
     def test_ausschnitt_drehen(self):
-        """Stufe n: Ausschnitte drehen rechnerisch richtig, auch mit fehlenden Angaben und mehreren Vierteldrehungen."""
+        """Stufe 69: Ausschnitte drehen rechnerisch richtig, auch mit fehlenden Angaben und mehreren Vierteldrehungen."""
         dreh = api_modul_turned_crop
         self.assertEqual({"TOP": 0, "LEFT": 0, "HEIGHT": 50, "WIDTH": 60}, dreh({"top": 0, "left": 0, "height": 60, "width": 50}, 100, 60, 1))
         self.assertEqual({"TOP": 0, "LEFT": 50, "HEIGHT": 60, "WIDTH": 50}, dreh({"top": 0, "left": 0, "height": 60, "width": 50}, 100, 60, 2))
