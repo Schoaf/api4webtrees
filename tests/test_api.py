@@ -2158,22 +2158,45 @@ class Ausschnitt(unittest.TestCase):
         s.post("UnlinkMedia", "gedcoml", {"media": m}, xref="I2")
 
 
-    def test_drehen(self):
-        """Stufe n: Bild drehen - die Datei dreht sich, die Ausschnitte aller Verweise drehen mit."""
+    @staticmethod
+    def rot_blau():
+        """100 x 60: links rot, rechts blau."""
         import struct
         import zlib
-        s = U.sitzung("admin")
-        # 100 x 60: links rot, rechts blau
         zeile = b"\x00" + (b"\xff\x00\x00" * 50) + (b"\x00\x00\xff" * 50)
         def block(art, daten):
             return struct.pack(">I", len(daten)) + art + daten + struct.pack(">I", zlib.crc32(art + daten) & 0xffffffff)
-        png = (b"\x89PNG\r\n\x1a\n" + block(b"IHDR", struct.pack(">IIBBBBB", 100, 60, 8, 2, 0, 0, 0))
-               + block(b"IDAT", zlib.compress(zeile * 60)) + block(b"IEND", b""))
+        return (b"\x89PNG\r\n\x1a\n" + block(b"IHDR", struct.pack(">IIBBBBB", 100, 60, 8, 2, 0, 0, 0))
+                + block(b"IDAT", zlib.compress(zeile * 60)) + block(b"IEND", b""))
+
+    @staticmethod
+    def hochladen(s, baum, xref, png):
         rumpf, art = manifest.multipart({"title": "Rot und Blau"}, ("drehen.png", png, "image/png"))
-        req = urllib.request.Request(s.url("/module/_api4webtrees_/Media/gedcoml", xref="I2"), data=rumpf, method="POST")
+        req = urllib.request.Request(s.url(f"/module/_api4webtrees_/Media/{baum}", xref=xref), data=rumpf, method="POST")
         req.add_header("Content-Type", art)
         req.add_header("X-CSRF-TOKEN", s.csrf)
-        m = s._senden(req).json["media"]
+        return s._senden(req).json["media"]
+
+    def test_drehen_wartet(self):
+        """Stufe n: ohne automatische Freigabe warten neue Datei und Rahmen zusammen; abgelehnt bleibt beides wie vorher."""
+        s = U.sitzung("admin")
+        m = self.hochladen(s, "testbaum", "I1", self.rot_blau())
+        s.post("MediaCrop", "testbaum", {"media": m, "crop": {"top": 0, "left": 0, "height": 60, "width": 50}}, xref="I1")
+        vorher = s.get("MediaObject", "testbaum", xref=m).json["files"][0]["path"]
+        b = U.sitzung("bearbeiter").post("MediaRotate", "testbaum", {"quarterTurns": 1}, xref=m).json
+        self.assertEqual((True, True, 1), (b.get("ok"), b.get("pending"), b.get("turnedCrops")), b)
+        self.assertTrue(os.path.exists(os.path.join(umgebung.WT, "data", "media", b["file"])), b)
+        s.post("Reject", "testbaum", {}, xref=m)
+        s.post("Reject", "testbaum", {}, xref="I1")
+        self.assertEqual(vorher, s.get("MediaObject", "testbaum", xref=m).json["files"][0]["path"])
+        rahmen = next(x for x in s.get("Individual", "testbaum", xref="I1").json["media"] if x["xref"] == m)["crop"]
+        self.assertEqual({"top": 0, "left": 0, "height": 60, "width": 50}, rahmen)
+        s.post("UnlinkMedia", "testbaum", {"media": m}, xref="I1")
+
+    def test_drehen(self):
+        """Stufe n: Bild drehen - die Datei dreht sich, die Ausschnitte aller Verweise drehen mit."""
+        s = U.sitzung("admin")
+        m = self.hochladen(s, "gedcoml", "I2", self.rot_blau())
         # Rahmen um die linke (rote) Haelfte
         s.post("MediaCrop", "gedcoml", {"media": m, "crop": {"top": 0, "left": 0, "height": 60, "width": 50}}, xref="I2")
 
@@ -2193,7 +2216,49 @@ class Ausschnitt(unittest.TestCase):
         self.assertEqual(["60", "100", "ff0000", "ff"], bild)
         rahmen = next(x for x in s.get("Individual", "gedcoml", xref="I2").json["media"] if x["xref"] == m)["crop"]
         self.assertEqual({"top": 0, "left": 0, "height": 50, "width": 60}, rahmen)
+        # Das gedrehte Bild ist eine neue Datei, die alte bleibt fuer die Verwaltung liegen
+        self.assertEqual((a["file"], True), (pfad, pfad.endswith("-turned.png")), a)
+        self.assertTrue(os.path.exists(os.path.join(umgebung.WT, "data", "media", pfad.replace("-turned", ""))))
+
         s.post("UnlinkMedia", "gedcoml", {"media": m}, xref="I2")
+
+    def test_dateiname_gedreht(self):
+        """Stufe n: das gedrehte Bild bekommt einen freien Namen, ohne den Zusatz zu stapeln."""
+        code = (f"require '{umgebung.MODUL}/src/WriteActions.php'; final class T {{ use \\Api4Webtrees\\WriteActions; }} "
+                "$belegt = ['a/foto-turned.jpg']; $f = fn ($n) => in_array($n, $belegt, true); "
+                "echo json_encode([T::turnedFilename('a/foto.jpg', $f), T::turnedFilename('a/foto-turned.jpg', $f), "
+                "T::turnedFilename('a/foto-turned-2.jpg', $f), T::turnedFilename('scan', $f)]);")
+        namen = json.loads(subprocess.run(["php", "-r", code], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(["a/foto-turned-2.jpg", "a/foto-turned-2.jpg", "a/foto-turned-2.jpg", "scan-turned"], namen)
+
+    def test_exif_bleibt(self):
+        """Stufe n: das gedrehte JPEG behaelt die EXIF-Daten des alten, mit Ausrichtung 1 und ohne altes Vorschaubild."""
+        import base64
+        import struct
+        jpeg = base64.b64decode(subprocess.run(
+            ["php", "-r", "$i = imagecreatetruecolor(4, 2); ob_start(); imagejpeg($i); echo base64_encode(ob_get_clean());"],
+            capture_output=True, text=True, check=True).stdout)
+        # IFD0 mit Kamera (0x010F, ASCII) und Ausrichtung 6, danach ein Verweis auf IFD1 (Vorschaubild)
+        kamera = b"Testcam\x00"
+        tiff = (b"II*\x00" + struct.pack("<I", 8) + struct.pack("<H", 2)
+                + struct.pack("<HHII", 0x010F, 2, len(kamera), 38) + struct.pack("<HHIHH", 0x0112, 3, 1, 6, 0)
+                + struct.pack("<I", 46) + kamera)
+        app1 = b"\xff\xe1" + struct.pack(">H", len(tiff) + 8) + b"Exif\x00\x00" + tiff
+        original = jpeg[:2] + app1 + jpeg[2:]
+        code = (f"require '{umgebung.MODUL}/src/WriteActions.php'; final class T {{ use \\Api4Webtrees\\WriteActions; }} "
+                "[$a, $b] = explode(',', stream_get_contents(STDIN)); "
+                "echo base64_encode(T::withExif(base64_decode($a), base64_decode($b)));")
+        ein = base64.b64encode(original) + b"," + base64.b64encode(original)
+        aus = base64.b64decode(subprocess.run(["php", "-r", code], input=ein, capture_output=True, check=True).stdout)
+        self.assertEqual(1, aus.count(b"Exif\x00\x00"))
+        self.assertIn(b"Testcam", aus)
+        neu = aus[aus.index(b"Exif\x00\x00") + 6:]
+        self.assertEqual((0x0112, 1), struct.unpack("<HHIH", neu[22:32])[0:4:3])
+        self.assertEqual(0, struct.unpack("<I", neu[34:38])[0])
+        # Ohne EXIF oder bei PNG bleibt das gedrehte Bild, wie es ist
+        roh = base64.b64decode(subprocess.run(["php", "-r", code], input=base64.b64encode(jpeg) + b"," + base64.b64encode(jpeg),
+                                              capture_output=True, check=True).stdout)
+        self.assertEqual(jpeg, roh)
 
     def test_ausschnitt_drehen(self):
         """Stufe n: Ausschnitte drehen rechnerisch richtig, auch mit fehlenden Angaben und mehreren Vierteldrehungen."""
