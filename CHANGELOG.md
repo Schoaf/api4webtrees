@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased
+**Level 70 – legal pages of the website.**
+An app has no footer, so the legal notice and the privacy policy of the website could not be reached from it.
+`GET Info` now has `legalLinks`: one entry per page with `types` (`imprint`, `privacy`, `terms` …), `title` and `url`,
+also without signing in. It comes from three sources: two new, optional fields in the settings of the module, where the
+administrator enters the addresses of legal notice and privacy policy (the pages may be outside webtrees, e.g. on the
+website of the society); every enabled module that offers a public method `legalLinks()`; and webtrees' own privacy
+policy when it is switched on. The format and the idea of modules reporting their pages are Hermann Hartenthaler's
+(hartenthaler/hh_legal_notice#177), prompted by Andreas Scharf (Schoaf/webtrees-mobile#11) – a module that follows that
+contract is picked up without any change here.
+
 **Level 69 – `POST MediaRotate`:** turns the image of a media object by 90°, 180° or 270° clockwise – for a photo taken the
 wrong way round. GEDCOM has no rotation, so the turned image is saved under a new file name and the media object points
 to it; the crop of every link to it turns along, so each marked frame stays on the same face. Both go through pending

@@ -9,6 +9,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import urllib.parse
 import urllib.request
@@ -1712,7 +1713,7 @@ class StufeZweiundfuenfzig(unittest.TestCase):
     """Alter und Verwandtschaft der Paten und Zeugen, Ereignis der Fundstelle, Notizen am Bild."""
 
     def test_stufe(self):
-        self.assertEqual(69, U.sitzung(None).get("Info").json["api"])
+        self.assertEqual(70, U.sitzung(None).get("Info").json["api"])
 
     def test_beteiligte_mit_alter_und_verwandtschaft(self):
         person = U.sitzung("admin").get("Individual", "testbaum", xref="I1").json
@@ -2856,6 +2857,129 @@ class Schreiben(unittest.TestCase):
             umgebung.sql("DELETE FROM wt_site_setting WHERE setting_name = 'SHOW_REGISTER_CAUTION'")
             umgebung.sql("INSERT OR REPLACE INTO wt_site_setting (setting_name, setting_value) VALUES ('USE_REGISTRATION_MODULE', '1')")
         self.assertTrue(form()["isSelfRegistrationAllowed"])
+
+    def _rechtsseiten_speichern(self, impressum, datenschutz):
+        """Die Einstellungsseite absenden, wie der Verwalter es tut; die uebrigen Felder bleiben, wie sie sind."""
+        s = U.sitzung("admin")
+        admin_url = s.url("/module/_api4webtrees_/Admin")
+        formular = s._senden(urllib.request.Request(admin_url)).text
+        csrf = re.search(r'name="_csrf" value="([^"]+)"', formular).group(1)
+        felder = [("_csrf", csrf), ("legal_imprint", impressum), ("legal_privacy", datenschutz)]
+        felder += [("trees[]", b) for b in re.findall(r'name="trees\[\]" value="([^"]+)"[^>]* checked', formular)]
+        felder += [("apps[]", a) for a in re.findall(r'name="apps\[\]" value="([^"]+)"[^>]* checked', formular)]
+        felder += [("hint_role", re.search(r'<option value="([^"]*)" selected>', formular).group(1))]
+        req = urllib.request.Request(admin_url, data=urllib.parse.urlencode(felder).encode(), method="POST")
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+        self.assertIn(s._senden(req).status, (302, 303))
+        return s._senden(urllib.request.Request(admin_url)).text
+
+    def test_rechtsseiten_in_info(self):
+        """Stufe 70: Info.legalLinks nennt die rechtlichen Seiten des Betreibers - auch Gaesten, ohne Eintrag die von webtrees."""
+        def seiten(sitzung=None):
+            return (sitzung or U.sitzung()).info()["legalLinks"]
+
+        # Ohne Eintrag: die Datenschutzseite von webtrees, mit dem Baum, den der Gast sehen darf
+        kern = seiten()
+        self.assertEqual(1, len(kern))
+        self.assertEqual({"types", "title", "url"}, set(kern[0]))
+        self.assertEqual((["privacy"], "Datenschutzerklärung"), (kern[0]["types"], kern[0]["title"]))
+        self.assertIn("privacy-policy", kern[0]["url"])
+        self.assertIn("testbaum", kern[0]["url"])
+        self.assertTrue(kern[0]["url"].startswith("http"))
+        s = U.sitzung()
+        self.assertEqual(200, s._senden(urllib.request.Request(kern[0]["url"])).status)
+        # In der Sprache der Anfrage
+        self.assertEqual("Privacy policy", U.sitzung().get("Info", lang="en-GB").json["legalLinks"][0]["title"])
+
+        try:
+            # Der Betreiber traegt zwei Adressen ein, auch ausserhalb von webtrees: sie stehen vorn
+            formular = self._rechtsseiten_speichern("https://verein.example/impressum/", "https://verein.example/datenschutz/")
+            self.assertIn('value="https://verein.example/impressum/"', formular)
+            alle = seiten()
+            self.assertEqual([(["imprint"], "Impressum", "https://verein.example/impressum/"),
+                              (["privacy"], "Datenschutzerklärung", "https://verein.example/datenschutz/")],
+                             [(e["types"], e["title"], e["url"]) for e in alle[:2]])
+            self.assertEqual(kern, alle[2:])
+            self.assertEqual("Legal notice", U.sitzung().get("Info", lang="en-GB").json["legalLinks"][0]["title"])
+            # Angemeldet dasselbe
+            self.assertEqual(alle, seiten(U.sitzung("mitglied")))
+
+            # Eine Seite fuer beides: ein Eintrag mit beiden Arten
+            self._rechtsseiten_speichern("https://verein.example/recht/", "https://verein.example/recht/")
+            self.assertEqual((["imprint", "privacy"], "Impressum und Datenschutzerklärung", "https://verein.example/recht/"),
+                             tuple(seiten()[0][k] for k in ("types", "title", "url")))
+            self.assertEqual(2, len(seiten()))
+
+            # Keine vollstaendige http(s)-Adresse: nicht uebernommen, der alte Wert bleibt
+            for falsch in ("javascript:alert(1)", "impressum.html", "ftp://verein.example/impressum", "https://"):
+                formular = self._rechtsseiten_speichern(falsch, "https://verein.example/recht/")
+                self.assertIn("wurde nicht übernommen", formular)
+                self.assertEqual("https://verein.example/recht/", seiten()[0]["url"])
+
+            # Die Datenschutzseite von webtrees abgeschaltet: sie fehlt, das Eingetragene bleibt
+            umgebung.sql("INSERT INTO wt_module (module_name, status) VALUES ('privacy-policy', 'disabled') "
+                         "ON CONFLICT (module_name) DO UPDATE SET status = 'disabled'")
+            try:
+                self.assertEqual(["https://verein.example/recht/"], [e["url"] for e in seiten()])
+            finally:
+                umgebung.sql("UPDATE wt_module SET status = 'enabled' WHERE module_name = 'privacy-policy'")
+        finally:
+            # Leer loescht
+            self._rechtsseiten_speichern("", "")
+        self.assertEqual(kern, seiten())
+
+        # Sind alle Stammbaeume privat, kaeme ein Gast an die Seite von webtrees nicht heran: sie fehlt ihm, Angemeldeten nicht
+        umgebung.sql("UPDATE wt_gedcom SET private=1 WHERE gedcom_name = 'testbaum'")
+        try:
+            self.assertEqual([], seiten())
+            self.assertEqual(["privacy"], seiten(U.sitzung("mitglied"))[0]["types"])
+        finally:
+            umgebung.sql("UPDATE wt_gedcom SET private=0 WHERE gedcom_name = 'testbaum'")
+        self.assertEqual(kern, seiten())
+
+    def test_rechtsseiten_von_modulen(self):
+        """Stufe 70: Info.legalLinks nimmt auf, was Module ueber legalLinks() melden (hh_legal_notice#177) - Ungueltiges
+        und ein Modul, das eine Ausnahme wirft, werden uebergangen."""
+        kopf = ("<?php\nuse Fisharebest\\Webtrees\\Module\\AbstractModule;\nuse Fisharebest\\Webtrees\\Module\\ModuleCustomInterface;\n"
+                "use Fisharebest\\Webtrees\\Module\\ModuleCustomTrait;\nreturn new class extends AbstractModule implements ModuleCustomInterface {\n"
+                "    use ModuleCustomTrait;\n    public function title(): string { return '%s'; }\n    public function legalLinks(): array { %s }\n};\n")
+        melder = """return [
+            ['types' => ['imprint', 'privacy'], 'title' => 'Impressum & Datenschutz <Verein>', 'url' => 'https://modul.example/recht', 'extra' => 'x'],
+            ['types' => ['terms', 'unbekannt'], 'title' => 'Nutzungsbedingungen', 'url' => 'http://modul.example/agb'],
+            ['types' => ['imprint'], 'title' => 'Noch einmal', 'url' => 'https://modul.example/recht'],
+            ['types' => [], 'title' => 'Ohne Art', 'url' => 'https://modul.example/a'],
+            ['types' => 'imprint', 'title' => 'Art keine Liste', 'url' => 'https://modul.example/b'],
+            ['types' => ['imprint', 5], 'title' => 'Art keine Zeichenkette', 'url' => 'https://modul.example/c'],
+            ['types' => ['imprint'], 'title' => '  ', 'url' => 'https://modul.example/d'],
+            ['types' => ['imprint'], 'url' => 'https://modul.example/e'],
+            ['types' => ['imprint'], 'title' => 'Kein http', 'url' => 'javascript:alert(1)'],
+            ['types' => ['imprint'], 'title' => 'Nicht vollstaendig', 'url' => '/module/x/Page'],
+            'kein Eintrag',
+        ];"""
+        ordner = {"legalmelder": kopf % ("Legal Melder", melder),
+                  "legalwurf": kopf % ("Legal Wurf", "throw new \\RuntimeException('kaputt');"),
+                  "legalfalsch": (kopf % ("Legal Falsch", "return 'nichts';")).replace("legalLinks(): array", "legalLinks(): mixed")}
+        vorher = U.sitzung().info()["legalLinks"]
+        try:
+            for name, inhalt in ordner.items():
+                os.makedirs(os.path.join(umgebung.WT, "modules_v4", name), exist_ok=True)
+                with open(os.path.join(umgebung.WT, "modules_v4", name, "module.php"), "w", encoding="utf-8") as f:
+                    f.write(inhalt)
+            info = U.sitzung().get("Info")
+            self.assertEqual(200, info.status)
+            neu = [e for e in info.json["legalLinks"] if e not in vorher]
+            self.assertEqual([{"types": ["imprint", "privacy"], "title": "Impressum & Datenschutz <Verein>", "url": "https://modul.example/recht"},
+                              {"types": ["terms", "unbekannt"], "title": "Nutzungsbedingungen", "url": "http://modul.example/agb"}], neu)
+            # Die Seite von webtrees bleibt dabei, hinter den Modulen
+            self.assertEqual(vorher, info.json["legalLinks"][len(neu):])
+            # Die Module sind geladen: sie zaehlen zu den verfuegbaren
+            module = next(b for b in U.sitzung("mitglied").info()["trees"] if b["name"] == "testbaum")["availableModules"]
+            self.assertTrue({"_legalmelder_", "_legalwurf_", "_legalfalsch_"} <= set(module))
+        finally:
+            for name in ordner:
+                shutil.rmtree(os.path.join(umgebung.WT, "modules_v4", name), ignore_errors=True)
+                umgebung.sql("DELETE FROM wt_module WHERE module_name = ?", f"_{name}_")
+        self.assertEqual(vorher, U.sitzung().info()["legalLinks"])
 
     def test_name_aendern_behaelt_unterangaben(self):
         # Beim Aendern des Namens darf nichts verloren gehen: Praefix, Spitzname und Notiz bleiben,

@@ -88,6 +88,12 @@ link to the “App” page: all signed-in users (default), a minimum role in the
 administrators only, or nobody. Only the display changes – the “App” page stays reachable (the settings link it per
 tree) and who may use the apps is set by the rights in webtrees.
 
+**Legal notice and privacy policy:** an app has no footer, so the legal pages of the website cannot be reached from
+it. Two optional fields take the addresses of the legal notice and of the privacy policy – the pages may be outside
+webtrees, e.g. on the website of the society. The interface hands them to the apps (`Info.legalLinks`, level 70),
+together with webtrees' own privacy policy and the pages of modules that report theirs through `legalLinks()`
+(contract: hartenthaler/hh_legal_notice#177). Whether and where an app shows them is up to the app.
+
 ![Settings page: install the app, family trees for the app, apps, status](docs/einstellungen.png)
 
 ## For users: the “App” page

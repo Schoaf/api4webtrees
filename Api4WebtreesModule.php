@@ -91,7 +91,7 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     // unter diesem Namen liegen bei Bestandsinstallationen noch die Einstellungen (siehe boot()).
     public const string OLD_MODULE_NAME = '_webtreesand-api_';
     // Was welche Stufe gebracht hat, steht in docs/API.md (Spalte "since") und in CHANGELOG.md.
-    public const int    API_VERSION = 69;
+    public const int    API_VERSION = 70;
 
     /** Benutzereinstellung je Baum: die Merkliste als Liste von Personenkennungen. */
     private const string BOOKMARKS_PREF = 'api4webtrees_bookmarks';
@@ -128,6 +128,11 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     // Leer = alle angemeldeten Benutzer, sonst die Mindestrolle im Baum oder "none".
     private const string HINT_ROLE_SETTING  = 'hint_role';
     private const array  HINT_ROLES         = ['', 'editor', 'moderator', 'manager', 'admin', 'none'];
+
+    // Ab Stufe 70: Adressen von Impressum und Datenschutzerklaerung, die der Betreiber in den Einstellungen eintraegt
+    // (auch ausserhalb von webtrees, z. B. auf der Vereinswebsite). Info.legalLinks gibt sie an die Apps weiter.
+    private const string LEGAL_IMPRINT_SETTING = 'legal_imprint_url';
+    private const string LEGAL_PRIVACY_SETTING = 'legal_privacy_url';
 
     private const int PAGE_SIZE           = 50;
     private const int MEDIA_PAGE_SIZE     = 60;

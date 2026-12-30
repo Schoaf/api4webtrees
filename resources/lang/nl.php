@@ -107,5 +107,11 @@ return [
     'Verbunden seit' => 'Verbonden sinds',
     'Zuletzt benutzt' => 'Laatst gebruikt',
     'Trennen' => 'Verbreken',
+    'Impressum und Datenschutzerklärung' => 'Juridische kennisgeving en privacybeleid',
+    'Impressum' => 'Juridische kennisgeving',
+    'In einer App gibt es die Fußzeile dieser Website nicht. Damit Benutzer das Impressum und die Datenschutzerklärung der Website auch dort finden, hier die Adressen der Seiten eintragen – sie dürfen auch außerhalb von webtrees liegen, etwa auf der Website des Vereins. Beide Felder sind freiwillig. Die Datenschutzseite von webtrees und die Seiten von Modulen, die ihre rechtlichen Seiten melden, gibt die Schnittstelle von selbst weiter.' => 'Een app heeft de voettekst van deze website niet. Vul hier de adressen van de pagina’s in, zodat gebruikers de juridische kennisgeving en het privacybeleid van de website ook daar vinden – ze mogen ook buiten webtrees staan, bijvoorbeeld op de website van de vereniging. Beide velden zijn optioneel. Het privacybeleid van webtrees zelf en de pagina’s van modules die hun juridische pagina’s melden, geeft de interface vanzelf door.',
+    'Adresse des Impressums' => 'Adres van de juridische kennisgeving',
+    'Adresse der Datenschutzerklärung' => 'Adres van het privacybeleid',
+    'Die Adresse „%s“ wurde nicht übernommen: Sie muss vollständig sein und mit http:// oder https:// beginnen.' => 'Het adres “%s” is niet opgeslagen: het moet volledig zijn en met http:// of https:// beginnen.',
     self::DESCRIPTION => 'JSON-interface voor de apps wtAnd, wtWin en wtTux – en elke andere client. Leest en schrijft met de rechten van de aangemelde gebruiker.',
 ];

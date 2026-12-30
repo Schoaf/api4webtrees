@@ -14,10 +14,12 @@ use Fisharebest\Webtrees\Elements\UnknownElement;
 use Fisharebest\Webtrees\Fact;
 use Fisharebest\Webtrees\Family;
 use Fisharebest\Webtrees\Http\Exceptions\HttpServiceUnavailableException;
+use Fisharebest\Webtrees\Http\RequestHandlers\ModuleAction;
 use Fisharebest\Webtrees\I18N;
 use Fisharebest\Webtrees\Individual;
 use Fisharebest\Webtrees\Media;
 use Fisharebest\Webtrees\Module\ModuleChartInterface;
+use Fisharebest\Webtrees\Module\ModuleFooterInterface;
 use Fisharebest\Webtrees\Module\RelationshipsChartModule;
 use Fisharebest\Webtrees\Module\StatisticsChartModule;
 use Fisharebest\Webtrees\Note;
@@ -92,6 +94,7 @@ use function implode;
 use function in_array;
 use function intdiv;
 use function is_array;
+use function is_callable;
 use function is_string;
 use function json_encode;
 use function max;
@@ -99,6 +102,7 @@ use function mb_stripos;
 use function min;
 use function ob_get_clean;
 use function ob_start;
+use function parse_url;
 use function preg_match;
 use function preg_match_all;
 use function preg_quote;
@@ -106,14 +110,19 @@ use function preg_replace;
 use function preg_split;
 use function response;
 use function rewind;
+use function route;
 use function round;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
+use function strtolower;
+use function strlen;
 use function strtoupper;
 use function trim;
 use function usort;
 
+use const PHP_URL_HOST;
+use const PHP_URL_SCHEME;
 use const PREG_SET_ORDER;
 use const PREG_SPLIT_NO_EMPTY;
 
@@ -197,6 +206,8 @@ trait ReadActions
             'trees'       => $trees,
             // Einstellungen der Seite "Anmelden"/"Neues Benutzerkonto anfordern" (Verwaltung > Website > Anmelden und Registrierung)
             'loginForm'   => $this->loginFormSettings(),
+            // Ab Stufe 70: Impressum, Datenschutzerklaerung und aehnliche Seiten des Betreibers dieser Website
+            'legalLinks'  => $this->legalLinkList($user),
         ]);
     }
 
@@ -855,6 +866,113 @@ trait ReadActions
                 ? I18N::translate('<p>Notice: By completing and submitting this form, you agree:</p><ul><li>to protect the privacy of living individuals listed on our site;</li><li>and in the text box below, to explain to whom you are related, or to provide us with information on someone who should be listed on our website.</li></ul>')
                 : null,
         ];
+    }
+
+    /**
+     * Ab Stufe 70: die rechtlichen Seiten des Betreibers dieser Website (Impressum, Datenschutzerklaerung ...) - damit
+     * eine App sie zeigen kann, ohne zu wissen, welches Modul oder welche Seite sie liefert. Auch ohne Anmeldung.
+     * Drei Quellen, in dieser Reihenfolge:
+     * 1. was der Betreiber in den Einstellungen dieses Moduls eingetragen hat (auch Seiten ausserhalb von webtrees),
+     * 2. was eingeschaltete Module ueber eine oeffentliche Methode legalLinks() melden - Format und Regeln nach
+     *    hartenthaler/hh_legal_notice#177 (Anstoss: Schoaf/webtrees-mobile#11): je Eintrag types, title, url.
+     *    Ein Modul, das eine Ausnahme wirft, und einzelne ungueltige Eintraege werden uebergangen,
+     * 3. die Datenschutzseite von webtrees selbst (Modul privacy-policy), wenn sie fuer diesen Benutzer in einem
+     *    Stammbaum eingeschaltet ist - ihre Adresse braucht einen Baum, genommen wird der erste, den er sehen darf.
+     * Dieselbe Adresse erscheint nur einmal; ihre Arten werden zusammengelegt.
+     *
+     * @return list<array{types:list<string>,title:string,url:string}>
+     */
+    private function legalLinkList(UserInterface $user): array
+    {
+        $links = [];
+        $add   = static function (array $types, string $title, string $url) use (&$links): void {
+            if (isset($links[$url])) {
+                $links[$url]['types'] = array_values(array_unique([...$links[$url]['types'], ...$types]));
+            } else {
+                $links[$url] = ['types' => array_values(array_unique($types)), 'title' => $title, 'url' => $url];
+            }
+        };
+
+        $imprint = self::legalUrl($this->getPreference(self::LEGAL_IMPRINT_SETTING));
+        $privacy = self::legalUrl($this->getPreference(self::LEGAL_PRIVACY_SETTING));
+
+        if ($imprint !== '' && $imprint === $privacy) {
+            $add(['imprint', 'privacy'], I18N::translate('Impressum und Datenschutzerklärung'), $imprint);
+        } else {
+            if ($imprint !== '') {
+                $add(['imprint'], I18N::translate('Impressum'), $imprint);
+            }
+            if ($privacy !== '') {
+                $add(['privacy'], I18N::translate('Privacy policy'), $privacy);
+            }
+        }
+
+        $module_service = Registry::container()->get(ModuleService::class);
+
+        foreach ($module_service->all() as $module) {
+            if ($module === $this || !is_callable([$module, 'legalLinks'])) {
+                continue;
+            }
+
+            try {
+                $entries = $module->legalLinks();
+            } catch (Throwable) {
+                continue;
+            }
+
+            foreach (is_array($entries) ? $entries : [] as $entry) {
+                $types = is_array($entry) ? ($entry['types'] ?? null) : null;
+                $title = is_array($entry) && is_string($entry['title'] ?? null) ? trim($entry['title']) : '';
+                $url   = is_array($entry) && is_string($entry['url'] ?? null) ? self::legalUrl($entry['url']) : '';
+
+                if (!is_array($types) || $types === [] || $title === '' || $url === '') {
+                    continue;
+                }
+
+                if (array_filter($types, static fn (mixed $type): bool => !is_string($type) || trim($type) === '') !== []) {
+                    continue;
+                }
+
+                $add(array_values($types), $title, $url);
+            }
+        }
+
+        $core = $module_service->findByName('privacy-policy');
+
+        if ($core instanceof ModuleFooterInterface) {
+            foreach (Registry::container()->get(TreeService::class)->all() as $tree) {
+                if (Compat::levelValue($core->accessLevel($tree, ModuleFooterInterface::class)) >= Compat::levelValue(Auth::accessLevel($tree, $user))) {
+                    $all = ['module' => $core->name(), 'action' => 'Page', 'tree' => $tree->name()];
+
+                    try {
+                        $url = route('module', $all);
+                    } catch (Throwable) {
+                        $url = route(ModuleAction::class, $all);
+                    }
+
+                    $add(['privacy'], I18N::translate('Privacy policy'), $url);
+                    break;
+                }
+            }
+        }
+
+        return array_values($links);
+    }
+
+    /**
+     * Eine Adresse fuer legalLinks: vollstaendig, http oder https, ohne Leer- und Steuerzeichen - sonst ''.
+     */
+    private static function legalUrl(string $url): string
+    {
+        $url = trim($url);
+
+        if ($url === '' || strlen($url) > 2000 || preg_match('/[\s\x00-\x1f\x7f"<>]/', $url) === 1) {
+            return '';
+        }
+
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+
+        return in_array($scheme, ['http', 'https'], true) && (string) parse_url($url, PHP_URL_HOST) !== '' ? $url : '';
     }
 
     /**

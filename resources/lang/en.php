@@ -107,5 +107,11 @@ return [
     'Verbunden seit' => 'Connected since',
     'Zuletzt benutzt' => 'Last used',
     'Trennen' => 'Disconnect',
+    'Impressum und Datenschutzerklärung' => 'Legal notice and privacy policy',
+    'Impressum' => 'Legal notice',
+    'In einer App gibt es die Fußzeile dieser Website nicht. Damit Benutzer das Impressum und die Datenschutzerklärung der Website auch dort finden, hier die Adressen der Seiten eintragen – sie dürfen auch außerhalb von webtrees liegen, etwa auf der Website des Vereins. Beide Felder sind freiwillig. Die Datenschutzseite von webtrees und die Seiten von Modulen, die ihre rechtlichen Seiten melden, gibt die Schnittstelle von selbst weiter.' => 'An app does not have the footer of this website. So that users find the legal notice and the privacy policy of the website there as well, enter the addresses of the pages here – they may also be outside webtrees, for example on the website of the society. Both fields are optional. The interface passes on webtrees’ own privacy policy and the pages of modules that report their legal pages by itself.',
+    'Adresse des Impressums' => 'Address of the legal notice',
+    'Adresse der Datenschutzerklärung' => 'Address of the privacy policy',
+    'Die Adresse „%s“ wurde nicht übernommen: Sie muss vollständig sein und mit http:// oder https:// beginnen.' => 'The address “%s” was not saved: it must be complete and start with http:// or https://.',
     self::DESCRIPTION => 'JSON interface for the apps wtAnd, wtWin and wtTux – and any other client. Reads and writes with the rights of the signed-in user.',
 ];
