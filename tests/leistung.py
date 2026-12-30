@@ -100,10 +100,21 @@ def main(groessen):
                 ("Relationship", baum, {"xref1": "I1", "xref2": tief}),   # ohne Verwandtschaft
                 ("Relationship", baum, {"xref1": "I1", "xref2": fern}),   # Ahn und ferner Nachfahre
                 ("Relationship", baum, {"xref1": fern, "xref2": "I2"}),
+                ("Relationship", baum, {"xref1": "I1", "xref2": fern, "recursion": 99}),   # mit Umwegen (Stufe 54)
+                ("Relationship", baum, {"xref1": fern, "xref2": "I2", "recursion": 99}),
                 ("Family", baum, {"xref": "F1"}),
                 ("Anniversaries", baum, {"days": 1}),    # Erinnerung am Handy
                 ("Anniversaries", baum, {"days": 14}),   # Startseite der Apps
                 ("Anniversaries", baum, {"days": 60}),   # groesster erlaubter Wert
+                ("Calendar", baum, {"view": "day", "year": 2026, "month": 6, "day": 15}),   # Kalender (Stufe 58)
+                ("Calendar", baum, {"view": "month", "year": 2026, "month": 6}),
+                ("Calendar", baum, {"view": "month", "year": 2026, "month": 6, "of": "living"}),
+                ("Calendar", baum, {"view": "year", "year": 1900}),
+                ("Statistics", baum, {}),   # Statistik (Stufe 59)
+                ("Search", baum, {"q": "Schmidt"}), ("Search", baum, {"mode": "phonetic", "lastname": "Schmidt"}),
+                ("Search", baum, {"mode": "advanced", "fields[INDI:NAME:SURN]": "Schmidt"}),   # Suche (Stufe 61)
+                ("Statistics", baum, {"part": "individuals"}), ("Statistics", baum, {"part": "families"}),
+                ("Statistics", baum, {"part": "other"}),   # Stufe 61
                 ("Places", baum, {"q": ""}),
                 ("Places", baum, {"list": 1}),
                 ("Place", baum, {"name": "Offenbach, Offenbach, Hessen, Deutschland"}),

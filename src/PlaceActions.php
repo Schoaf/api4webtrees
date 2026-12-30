@@ -10,7 +10,6 @@ use Fisharebest\Webtrees\DB;
 use Fisharebest\Webtrees\Fact;
 use Fisharebest\Webtrees\Family;
 use Fisharebest\Webtrees\GedcomRecord;
-use Fisharebest\Webtrees\I18N;
 use Fisharebest\Webtrees\Individual;
 use Fisharebest\Webtrees\Location;
 use Fisharebest\Webtrees\Note;
@@ -135,10 +134,17 @@ trait PlaceActions
         [$lat, $lng, $source] = $this->placeCoordinates($here, $location, $context);
 
         $children = $this->childLocations($children, $seen, $here['name'], $location, $context);
+
+        // Ab Stufe 64: die Zahlen samt allen Orten darunter - ein Land oder Kreis hat oft selbst kein Ereignis.
+        $below = $this->eventsBelow($tree, $ids, mb_strtolower($here['name']));
+        foreach ($children as &$child) {
+            $child['eventsBelow'] = $below['children'][mb_strtolower(explode(', ', $child['name'])[0])] ?? 0;
+        }
+        unset($child);
         $lists    = $this->placeRecordsJson($here['facts']);
         $levels   = explode(', ', $here['name']);
 
-        $comparator = I18N::comparator();
+        $comparator = Compat::comparator();
         usort($children, static fn (array $a, array $b): int => $comparator($a['name'], $b['name']));
 
         return response([
@@ -149,6 +155,8 @@ trait PlaceActions
             'events'          => $here['events'],
             'unlinked'        => max(0, $here['events'] - array_sum($here['locs'])),
             'eventCounts'     => $this->eventCounts($here['facts']),
+            'eventsBelow'     => $below['events'],
+            'eventCountsBelow' => $below['counts'],
             'lat'             => $lat,
             'lng'             => $lng,
             'coordSource'     => $source,
@@ -249,7 +257,7 @@ trait PlaceActions
      */
     private function placeRecordsJson(array $facts_by_record): array
     {
-        $comparator  = I18N::comparator();
+        $comparator  = Compat::comparator();
         $individuals = [];
         $families    = [];
         foreach ($facts_by_record as $facts) {
@@ -277,6 +285,7 @@ trait PlaceActions
                 'sex'      => $this->sexCode($e['record']),
                 'private'  => false,
                 'lifespan' => $this->plain($e['record']->lifespan()),
+                'lifespanGedcom' => $this->lifespanGedcom($e['record']),
                 'url'      => $e['record']->url(),
                 'facts'    => $events($e['facts']),
             ], array_slice($individuals, 0, self::LINKED_RECORDS_LIMIT)),
@@ -290,6 +299,59 @@ trait PlaceActions
             'moreIndividuals' => max(0, count($individuals) - self::LINKED_RECORDS_LIMIT),
             'moreFamilies'    => max(0, count($families) - self::LINKED_RECORDS_LIMIT),
         ];
+    }
+
+    /**
+     * Sichtbare Ereignisse an diesem Ort und an allen Orten darunter (jede Ebene): Gesamtzahl, Aufteilung wie
+     * eventCounts() und je direktem Unterort (Blattname in Kleinbuchstaben) dessen Zahl samt seinen Unterorten.
+     * webtrees verknuepft einen Datensatz mit jeder Ebene seines Orts - geladen wird also, was am Ort oder darunter liegt.
+     *
+     * @param list<int> $placeIds
+     *
+     * @return array{events:int,counts:array{birth:int,marriage:int,death:int,other:int},children:array<string,int>}
+     */
+    private function eventsBelow(Tree $tree, array $placeIds, string $key): array
+    {
+        $result = ['events' => 0, 'counts' => ['birth' => 0, 'marriage' => 0, 'death' => 0, 'other' => 0], 'children' => []];
+        $suffix = ', ' . $key;
+
+        foreach ($this->recordsAtPlaces($tree, $placeIds) as $record) {
+            if (!$record->canShow()) {
+                continue;
+            }
+
+            if ($this->exactPath($record)) {
+                // Ereignisse mit eigener Sperre: ueber facts() und canShow(), wie placeUsage()
+                $found = [];
+                foreach ($record->facts() as $fact) {
+                    if ($fact->canShow() && $fact->place()->gedcomName() !== '') {
+                        $found[] = [explode(':', $fact->tag())[1] ?? $fact->tag(), $fact->place()->gedcomName()];
+                    }
+                }
+            } else {
+                preg_match_all('/\n1 (\S+)[^\n]*(?:\n(?:2 (?!PLAC )|[3-9] )[^\n]*)*\n2 PLAC ([^\n]*)/', $record->gedcom(), $matches, PREG_SET_ORDER);
+                $found = array_map(fn (array $m): array => [$m[1], $this->placeName($m[2])], $matches);
+            }
+
+            foreach ($found as [$tag, $place]) {
+                $name = mb_strtolower($place);
+
+                if ($name !== $key && !str_ends_with($name, $suffix)) {
+                    continue;
+                }
+
+                $result['events']++;
+                $result['counts'][match ($tag) { 'BIRT' => 'birth', 'MARR' => 'marriage', 'DEAT' => 'death', default => 'other' }]++;
+
+                if ($name !== $key) {
+                    $levels = explode(', ', mb_substr($name, 0, mb_strlen($name) - mb_strlen($suffix)));
+                    $leaf   = $levels[count($levels) - 1];
+                    $result['children'][$leaf] = ($result['children'][$leaf] ?? 0) + 1;
+                }
+            }
+        }
+
+        return $result;
     }
 
     /**
@@ -335,9 +397,22 @@ trait PlaceActions
             return $this->error(403, 'not-editable');
         }
 
-        foreach (['gov', 'note', 'postalCode', 'region', 'country', 'shortName', 'type'] as $field) {
+        foreach (['gov', 'note', 'postalCode', 'region', 'country', 'shortName', 'type', 'adminId', 'adminIdType'] as $field) {
             if (GedcomText::looksLikePointer($this->str($body, $field))) {
                 return $this->error(400, 'invalid-value');
+            }
+        }
+
+        if (array_key_exists('otherNames', $body)) {
+            if (!is_array($body['otherNames'])) {
+                return $this->error(400, 'invalid-value');
+            }
+            foreach ($body['otherNames'] as $entry) {
+                foreach (['value', 'date', 'lang', 'abbr'] as $field) {
+                    if (!is_array($entry) || GedcomText::looksLikePointer($this->str($entry, $field))) {
+                        return $this->error(400, 'invalid-value');
+                    }
+                }
             }
         }
 
@@ -472,6 +547,41 @@ trait PlaceActions
             }, $rest, 1);
         }
 
+        // Weitere Namen (frueher, andere Sprache) - ab Stufe 53: alle "1 NAME" nach dem ersten werden ersetzt. Der erste
+        // ist der Name, unter dem der Ort im Baum steht, und bleibt. Bleibt der Wert eines weiteren Namens gleich,
+        // behaelt er seine uebrigen Unterzeilen (Quellen, Notizen); DATE, LANG und ABBR kommen aus dem Auftrag.
+        if (array_key_exists('otherNames', $body)) {
+            $old = array_slice(GedcomText::subrecords($rest, 1, 'NAME'), 1);
+            $new = '';
+            foreach ($body['otherNames'] as $entry) {
+                $value = GedcomText::line($this->str($entry, 'value'));
+                if ($value === '') {
+                    continue;
+                }
+                $sub = '';
+                foreach ($old as $i => $o) {
+                    if (trim($o[0]) === $value) {
+                        $sub = $o[1];
+                        unset($old[$i]);
+                        break;
+                    }
+                }
+                $set = '';
+                foreach (['date' => 'DATE', 'lang' => 'LANG', 'abbr' => 'ABBR'] as $field => $tag) {
+                    if (array_key_exists($field, $entry)) {
+                        $part = GedcomText::line($this->str($entry, $field));
+                        $sub  = GedcomText::replaceSubrecords($sub, 2, $tag, '');
+                        $set .= $part === '' ? '' : "\n2 " . $tag . ' ' . $part;
+                    }
+                }
+                $new .= "\n1 NAME " . $value . $set . $sub;
+            }
+            $n    = 0;
+            $rest = (string) preg_replace_callback('/\n1 NAME(?: [^\n]*)?(?:\n[2-9] [^\n]*)*/', static function (array $m) use (&$n, $new): string {
+                return $n++ === 0 ? $m[0] . $new : '';
+            }, $rest);
+        }
+
         // Postleitzahl, Region, Land - vorhandene Schreibweise (POST/_POST) bleibt, neu als _POST
         foreach (['postalCode' => ['_POST', 'POST'], 'region' => ['_STAE'], 'country' => ['_CTRY']] as $field => $tags) {
             if (array_key_exists($field, $body)) {
@@ -484,6 +594,30 @@ trait PlaceActions
                     $rest = GedcomText::replaceSubrecords($rest, 1, $t, '');
                 }
                 $rest .= $value === '' ? '' : "\n1 " . $tag . ' ' . $value;
+            }
+        }
+
+        // Amtliche Kennung (1 _AIDN mit 2 TYPE: AGS, INSEE ...) - ab Stufe 53. GEDCOM-L erlaubt mehrere Kennungen mit Art,
+        // Datum und Quelle; geaendert wird nur der Wert der juengsten Kennung dieser Art, ihre Unterzeilen und alle anderen
+        // Kennungen bleiben. Gibt es keine dieser Art, kommt eine neue dazu. Leer entfernt die Kennungen dieser Art.
+        if (array_key_exists('adminId', $body)) {
+            $adminId   = GedcomText::line($this->str($body, 'adminId'));
+            $adminType = GedcomText::line($this->str($body, 'adminIdType'));
+            $ids       = GedcomText::subrecords($rest, 1, '_AIDN');
+            $rest      = GedcomText::replaceSubrecords($rest, 1, '_AIDN', '');
+            $same      = static fn (array $id): bool => strcasecmp(trim(GedcomText::subrecords($id[1], 2, 'TYPE')[0][0] ?? ''), $adminType) === 0;
+            $latest    = null;
+            foreach ($ids as $i => $id) {
+                $latest = $same($id) ? $i : $latest;
+            }
+            foreach ($ids as $i => $id) {
+                if ($same($id) && $adminId === '') {
+                    continue;
+                }
+                $rest .= "\n1 _AIDN " . ($i === $latest ? $adminId : $id[0]) . $id[1];
+            }
+            if ($adminId !== '' && $latest === null) {
+                $rest .= "\n1 _AIDN " . $adminId . ($adminType === '' ? '' : "\n2 TYPE " . $adminType);
             }
         }
 
@@ -1012,7 +1146,7 @@ trait PlaceActions
             ];
         }
 
-        $comparator = I18N::comparator();
+        $comparator = Compat::comparator();
         usort($places, static fn (array $a, array $b): int => $comparator($a['name'], $b['name']));
 
         return response(['total' => count($places), 'places' => $places]);
@@ -1028,9 +1162,10 @@ trait PlaceActions
         if ($placeIds === []) {
             return [];
         }
-        // "2 PLAC Kortau, Allenstein" - genau dieser Ort, Leerzeichen um die Kommas wie bei webtrees beliebig
+        // "2 PLAC Kortau, Allenstein" - genau dieser Ort, Leerzeichen um die Kommas wie bei webtrees beliebig; leere Teile
+        // vorn und hinten laesst webtrees weg ("Kortau, Allenstein," aus manchen Programmen), also hier auch
         $parts   = array_map(static fn (string $t): string => preg_quote($t, '/'), explode(', ', $name));
-        $pattern  = '/\n2 PLAC ' . implode(' *,[, ]*', $parts) . ' *(?:\n|$)/iu';
+        $pattern  = '/\n2 PLAC [, ]*' . implode(' *,[, ]*', $parts) . '[, ]*(?:\n|$)/iu';
         $records = [];
 
         foreach ($this->recordsAtPlaces($tree, $placeIds) as $record) {
@@ -1226,7 +1361,7 @@ trait PlaceActions
         foreach ($records as $record) {
             if ($this->exactPath($record)) {
                 foreach ($this->placeUsage([$record], false) as $key => $u) {
-                    $this->placeMerge($usage, $key, $u);
+                    $this->placeMerge($usage, (string) $key, $u);
                 }
                 continue;
             }
@@ -1343,7 +1478,8 @@ trait PlaceActions
         $ids    = $this->placeIds($tree);
         $leaves = [];
         foreach (array_keys($ids) as $full) {
-            $leaf          = explode(', ', $full)[0];
+            // Ein Ortsname nur aus Ziffern ("62513") wird als Feldschluessel zur Zahl - wieder Text daraus machen.
+            $leaf          = explode(', ', (string) $full)[0];
             $leaves[$leaf] = ($leaves[$leaf] ?? 0) + 1;
         }
 

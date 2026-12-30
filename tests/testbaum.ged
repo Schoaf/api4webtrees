@@ -14,6 +14,8 @@
 2 SOUR @S1@
 3 PAGE Taufen 1800,
 4 CONT Nr. 4
+3 EVEN CHR
+4 ROLE CHIL
 3 QUAY 3
 3 DATA
 4 DATE 2 MAR 1800
@@ -63,6 +65,20 @@
 3 PAGE Begräbnisse 1880
 1 ASSO @I1@
 2 RELA friend
+1 FACT 21.1
+2 TYPE DNA Match
+2 NOTE Segments: 1
+3 CONT Longest segment: 21.1
+3 CONT Chromosome,Start,End,cM
+3 CONT 1,31096348,50093545,21.1
+2 RESN privacy
+1 FACT 35.5
+2 TYPE DNA Match
+2 NOTE Segments: 1
+3 CONT Longest segment: 35.5
+3 CONT Chromosome,Start,End,cM
+3 CONT 7,58054331,99000000,35.5
+2 RESN confidential
 1 FAMS @F1@
 0 @I4@ INDI
 1 NAME Karl /Offen/
@@ -80,7 +96,10 @@
 3 _LOC @L3@
 1 DEAT
 2 DATE 1900
+2 AGE 70y
+2 CAUS Altersschwäche
 1 FAMC @F1@
+2 PEDI BIRTH
 1 FAMS @F2@
 0 @I5@ INDI
 1 NAME Konrad /Markername/

@@ -6,8 +6,8 @@ namespace Api4Webtrees;
 
 use Fisharebest\Webtrees\Auth;
 use Fisharebest\Webtrees\DB;
+use Fisharebest\Webtrees\Elements\AbstractEventElement;
 use Fisharebest\Webtrees\Exceptions\FileUploadException;
-use Fisharebest\Webtrees\Date;
 use Fisharebest\Webtrees\Fact;
 use Fisharebest\Webtrees\Family;
 use Fisharebest\Webtrees\FlashMessages;
@@ -39,8 +39,10 @@ use function array_values;
 use function array_map;
 use function array_splice;
 use function array_pad;
+use function array_slice;
 use function array_keys;
 use function array_filter;
+use function array_merge;
 use function class_exists;
 use function explode;
 use function extension_loaded;
@@ -139,6 +141,20 @@ trait WriteActions
 
             if ($old instanceof ResponseInterface) {
                 return $old;
+            }
+        }
+
+        // Ab Stufe 65: beim Aendern wechselt tag die Ereignisart innerhalb von TAG_SWITCH_GROUPS (Taufe -> Geburt ...)
+        if ($old !== null && $this->str($body, 'gedcom') === '') {
+            $new_tag = strtoupper(trim($this->str($body, 'tag')));
+            $old_tag = $this->shortTag($old->tag());
+
+            if ($new_tag !== '' && $new_tag !== $old_tag) {
+                $group = array_values(array_filter(self::TAG_SWITCH_GROUPS, static fn (array $g): bool => in_array($old_tag, $g, true)));
+
+                if ($group === [] || !in_array($new_tag, $group[0], true)) {
+                    return $this->error(400, 'invalid-tag');
+                }
             }
         }
 
@@ -569,7 +585,7 @@ trait WriteActions
             }
         }
 
-        if (array_key_exists('date', $body) && $this->str($body, 'date') !== '' && !(new Date(strtoupper($this->str($body, 'date'))))->isOK()) {
+        if (array_key_exists('date', $body) && $this->str($body, 'date') !== '' && !GedcomText::dateIsValid(GedcomText::date($this->str($body, 'date')))) {
             return $this->error(400, 'invalid-date');
         }
 
@@ -670,12 +686,14 @@ trait WriteActions
         if (array_key_exists('date', $body) || array_key_exists('text', $body)) {
             // DATA buendelt Datum und Text der Fundstelle; nicht genannte Teile aus dem alten DATA uebernehmen
             $existing_data = GedcomText::subrecords($rest, $sub_level, 'DATA')[0][1] ?? '';
-            $date    = array_key_exists('date', $body) ? strtoupper(GedcomText::line($this->str($body, 'date'))) : (GedcomText::subrecords($existing_data, $sub_level + 1, 'DATE')[0][0] ?? '');
+            $old_date = GedcomText::subrecords($existing_data, $sub_level + 1, 'DATE')[0] ?? ['', ''];
+            $date     = array_key_exists('date', $body) ? GedcomText::date($this->str($body, 'date')) : $old_date[0];
             $text     = array_key_exists('text', $body) ? $this->str($body, 'text') : GedcomText::firstValue(ltrim($existing_data, "\n"), $sub_level + 1, 'TEXT');
             $data     = '';
 
             if ($date !== '') {
-                $data .= "\n" . ($sub_level + 1) . ' DATE ' . $date;
+                // Unterzeilen des alten Datums (TIME) bleiben, auch wenn sich das Datum aendert
+                $data .= "\n" . ($sub_level + 1) . ' DATE ' . $date . $old_date[1];
             }
 
             if (trim($text) !== '') {
@@ -812,9 +830,28 @@ trait WriteActions
     {
         $tree = Validator::attributes($request)->tree();
         $xref = $this->xrefOptional($request);
-        $name = GedcomText::line($this->str($this->body($request), 'name'));
+        $body = $this->body($request);
+        $name = GedcomText::line($this->str($body, 'name'));
 
-        if ($name === '' || GedcomText::looksLikePointer($name)) {
+        // Ab Stufe 63: Anschrift, Telefon, E-Mail, Webadresse. Gesendet = setzen, '' = entfernen, weggelassen = bleibt.
+        $lines = [];
+
+        foreach (['address' => 'ADDR', 'phone' => 'PHON', 'email' => 'EMAIL', 'www' => 'WWW'] as $field => $tag) {
+            if (is_string($body[$field] ?? null)) {
+                $value = $tag === 'ADDR' ? GedcomText::multiline($body[$field], 2) : GedcomText::line($body[$field]);
+
+                if (GedcomText::looksLikePointer($value)) {
+                    return $this->error(400, 'invalid-value');
+                }
+
+                $lines[$tag] = $value;
+            }
+        }
+
+        // Der Name ist beim Anlegen Pflicht; beim Aendern darf er fehlen, wenn nur die anderen Angaben kommen.
+        $rename = $xref === '' || array_key_exists('name', $body) || $lines === [];
+
+        if ($rename && ($name === '' || GedcomText::looksLikePointer($name))) {
             return $this->error(400, 'name-missing');
         }
 
@@ -823,7 +860,13 @@ trait WriteActions
                 return $this->error(403, 'not-editable');
             }
 
-            $repo = $tree->createRecord("0 @@ REPO\n1 NAME " . $name);
+            $gedcom = "0 @@ REPO\n1 NAME " . $name;
+
+            foreach ($lines as $tag => $value) {
+                $gedcom .= $value === '' ? '' : "\n1 " . $tag . ' ' . $value;
+            }
+
+            $repo = $tree->createRecord($gedcom);
 
             return $this->written($repo, ['xref' => $repo->xref()], 201);
         }
@@ -835,10 +878,161 @@ trait WriteActions
             return $denied;
         }
 
-        $gedcom = (string) preg_replace('/\n1 NAME [^\n]*(\n[2-9] [^\n]*)*/', '', $repo->gedcom());
-        $repo->updateRecord($gedcom . "\n1 NAME " . $name, true);
+        $gedcom = $repo->gedcom();
+
+        if ($rename) {
+            // Ab Stufe 63 bleibt der Name an seiner Stelle (sonst gleich hinter der Kopfzeile) - vorher rutschte er ans Ende.
+            $pattern = '/\n1 NAME [^\n]*(\n[2-9] [^\n]*)*/';
+            $marked  = (string) preg_replace($pattern, "\n1 NAME\x00", $gedcom, 1);
+            $marked  = (string) preg_replace($pattern, '', $marked);
+            $gedcom  = str_contains($marked, "\n1 NAME\x00")
+                ? str_replace("\n1 NAME\x00", "\n1 NAME " . $name, $marked)
+                : GedcomText::insertAfterFirstLine($marked, "\n1 NAME " . $name);
+        }
+
+        foreach ($lines as $tag => $value) {
+            // Nur die erste Zeile ihrer Art (die GET Repository nennt); weitere und alle fremden Unterzeilen bleiben.
+            $pattern = '/\n1 ' . $tag . '(?: [^\n]*)?((?:\n[2-9] [^\n]*)*)/';
+
+            if (preg_match($pattern, $gedcom) !== 1) {
+                $gedcom .= $value === '' ? '' : "\n1 " . $tag . ' ' . $value;
+                continue;
+            }
+
+            $gedcom = (string) preg_replace_callback($pattern, static function (array $match) use ($tag, $value): string {
+                if ($value === '') {
+                    return '';
+                }
+
+                // Fortsetzungen des alten Werts fallen weg, gegliederte Unterzeilen (2 ADR1, 2 CITY ...) bleiben.
+                return "\n1 " . $tag . ' ' . $value . preg_replace('/\n2 (CONT|CONC)(?: [^\n]*)?/', '', $match[1]);
+            }, $gedcom, 1);
+        }
+
+        $repo->updateRecord($gedcom, true);
 
         return $this->written($repo, ['xref' => $repo->xref()]);
+    }
+
+    /**
+     * Gemeinsame Notiz anlegen oder ihren Text aendern (ab Stufe 66): ohne ?xref neu, mit ?xref=N1 aendern.
+     * Rumpf: { text } - mehrere Zeilen erlaubt. Wie CreateNoteAction und EditNoteAction des Kerns: der Text steht in der
+     * Kopfzeile "0 @N1@ NOTE ..." und ihren Fortsetzungen; alles andere am Datensatz (Quellen, Sperre, Kennnummern)
+     * bleibt beim Aendern. Geloescht wird ueber DeleteRecord, angehaengt ueber Fact mit gedcom "1 NOTE @N1@".
+     */
+    public function postNoteAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree = Validator::attributes($request)->tree();
+        $xref = $this->xrefOptional($request);
+        $text = $this->str($this->body($request), 'text');
+
+        if (trim($text) === '') {
+            return $this->error(400, 'text-missing');
+        }
+
+        if (GedcomText::looksLikePointer($text)) {
+            return $this->error(400, 'invalid-value');
+        }
+
+        $text = GedcomText::multiline($text, 1);
+
+        if ($xref === '') {
+            if (!Auth::isEditor($tree)) {
+                return $this->error(403, 'not-editable');
+            }
+
+            $note = $tree->createRecord('0 @@ NOTE ' . $text);
+
+            return $this->written($note, ['xref' => $note->xref()], 201);
+        }
+
+        $note   = Registry::noteFactory()->make($xref, $tree);
+        $denied = $this->denyEdit($note);
+
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        // Die Kopfzeile samt Fortsetzungen ersetzen (der Kern kennt hier nur CONT; aus fremden Programmen kommt auch CONC)
+        $gedcom = (string) preg_replace_callback(
+            '/^0 @[^@]+@ NOTE[^\n]*(\n1 (CONT|CONC)[^\n]*)*/',
+            static fn (array $match): string => '0 @' . $note->xref() . '@ NOTE ' . $text,
+            $note->gedcom()
+        );
+
+        $note->updateRecord($gedcom, true);
+
+        return $this->written($note, ['xref' => $note->xref()]);
+    }
+
+    /**
+     * Den GEDCOM-Text eines ganzen Datensatzes ersetzen (ab Stufe 66): ?xref=I123   Rumpf: { gedcom }
+     * Das Gegenstueck zu GET Gedcom und zu "GEDCOM-Rohdaten bearbeiten" im Kern (EditRawRecordAction). Wer darf, wie
+     * bei GET Gedcom: Verwalter der Website immer, sonst wer den Datensatz bearbeiten darf, wenn im Baum
+     * SHOW_GEDCOM_RECORD an ist - sonst gedcom-hidden.
+     * - Die Kopfzeile bleibt, wie sie ist (Kennung und Art); nur bei einer gemeinsamen Notiz darf sich ihr Text aendern.
+     * - Jede weitere Zeile ist "<Ebene> <TAG> [Wert]", die Ebene steigt hoechstens um eins - sonst invalid-gedcom.
+     *   Leerzeilen fallen weg. Was die Zeilen bedeuten, prueft die Route nicht - wie der Kern.
+     * - Fakten, die GET Gedcom dem Benutzer nicht zeigt, bleiben erhalten (am Ende des Datensatzes), wie im Kern.
+     *   Fehlt dort in einem sichtbaren Fakt ein Verweis auf einen Datensatz, den der Benutzer nicht sehen darf,
+     *   wird nichts geschrieben (hidden-links) - der Verweis ginge sonst verloren.
+     * - Der Aenderungsvermerk (1 CHAN) wird neu gesetzt, wie bei jeder Schreibroute.
+     * Ein zum Loeschen vorgemerkter Datensatz ist wie ueberall not-editable.
+     */
+    public function postGedcomAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree   = Validator::attributes($request)->tree();
+        $record = Registry::gedcomRecordFactory()->make($this->xref($request), $tree);
+        $denied = $this->denyEdit($record);
+
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        if (!Auth::isAdmin() && $tree->getPreference('SHOW_GEDCOM_RECORD') !== '1') {
+            return $this->error(403, 'gedcom-hidden');
+        }
+
+        $lines = array_values(array_filter(
+            explode("\n", str_replace(["\r\n", "\r"], "\n", $this->str($this->body($request), 'gedcom'))),
+            static fn (string $line): bool => trim($line) !== ''
+        ));
+        $lines = array_map(static fn (string $line): string => ltrim($line), $lines);
+        $old   = $this->rawGedcom($record);
+        $head  = explode("\n", $old['gedcom'], 2)[0];
+
+        if ($lines === []) {
+            return $this->error(400, 'invalid-gedcom');
+        }
+
+        $same_head = $lines[0] === $head
+            || $record->tag() === 'NOTE' && preg_match('/^0 @' . preg_quote($record->xref(), '/') . '@ NOTE( .*)?$/', $lines[0]) === 1;
+
+        if (!$same_head) {
+            return $this->error(400, 'invalid-gedcom');
+        }
+
+        $previous = 0;
+
+        foreach (array_slice($lines, 1) as $line) {
+            if (preg_match('/^([1-9]) [A-Z_][A-Z0-9_]*( .*)?$/', $line, $match) !== 1 || (int) $match[1] > $previous + 1) {
+                return $this->error(400, 'invalid-gedcom');
+            }
+
+            $previous = (int) $match[1];
+        }
+
+        if ($old['hiddenLinks']) {
+            return $this->error(409, 'hidden-links');
+        }
+
+        $gedcom = implode("\n", [...$lines, ...$old['hidden']]);
+
+        if ($gedcom !== $record->gedcom()) {
+            $record->updateRecord($gedcom, true);
+        }
+
+        return $this->written($record);
     }
 
     /**
@@ -863,6 +1057,11 @@ trait WriteActions
 
         if (in_array($this->shortTag($fact->tag()), GedcomText::LINK_TAGS, true)) {
             return $this->error(400, 'link-tag-not-allowed');
+        }
+
+        // Ab Stufe 48: weitere Namen lassen sich loeschen, der letzte nicht - eine Person ohne Namen kennt webtrees nicht.
+        if ($this->shortTag($fact->tag()) === 'NAME' && $record->facts(['NAME'], false, null, true)->count() < 2) {
+            return $this->error(400, 'last-name');
         }
 
         $record->deleteFact($fact_id, true);
@@ -903,7 +1102,7 @@ trait WriteActions
         }
 
         foreach (['birthDate', 'deathDate', 'marriageDate'] as $key) {
-            if ($this->str($body, $key) !== '' && !(new Date($this->str($body, $key)))->isOK()) {
+            if ($this->str($body, $key) !== '' && !GedcomText::dateIsValid(GedcomText::date($this->str($body, $key)))) {
                 return $this->error(400, 'invalid-date');
             }
         }
@@ -914,8 +1113,18 @@ trait WriteActions
             }
         }
 
+        // Ab Stufe 48: pedigree - das Verhaeltnis des neuen Kindes zu den Eltern (nur bei relation child)
+        $pedigree = $this->pedigreeFromBody($body);
+
+        if ($pedigree === null) {
+            return $this->error(400, 'invalid-value');
+        }
+
         $given   = GedcomText::namePart($this->str($body, 'given'));
         $surname = GedcomText::namePart($this->str($body, 'surname'));
+        // Ab Stufe 49: Spitzname als eigene Zeile 2 NICK unter dem Namen, wie das Formular von webtrees ihn schreibt -
+        // nicht in Anfuehrungszeichen im Namen (die setzt erst die Anzeige, siehe recordName).
+        $nickname = GedcomText::namePart(str_replace('"', '', $this->str($body, 'nickname')));
         $sex     = strtoupper($this->str($body, 'sex', 'U'));
         $sex     = in_array($sex, ['M', 'F', 'U', 'X'], true) ? $sex : 'U';
 
@@ -958,6 +1167,7 @@ trait WriteActions
         $gedcom = "0 @@ INDI\n1 NAME " . trim($given . ' /' . $surname . '/');
         $gedcom .= $given === '' ? '' : "\n2 GIVN " . $given;
         $gedcom .= $surname === '' ? '' : "\n2 SURN " . $surname;
+        $gedcom .= $nickname === '' ? '' : "\n2 NICK " . $nickname;
         $gedcom .= "\n1 SEX " . $sex;
         $gedcom .= GedcomText::eventGedcom('BIRT', $this->str($body, 'birthDate'), $this->str($body, 'birthPlace'), false);
         $gedcom .= GedcomText::eventGedcom('DEAT', $this->str($body, 'deathDate'), $this->str($body, 'deathPlace'), ($body['dead'] ?? false) === true);
@@ -967,7 +1177,7 @@ trait WriteActions
 
         if ($relative !== null) {
             $marriage = $this->withLocPointers($tree, GedcomText::eventGedcom('MARR', $this->str($body, 'marriageDate'), $this->str($body, 'marriagePlace'), false));
-            $family   = $this->attach($relation, $new, $relative, $family, $marriage, false);
+            $family   = $this->attach($relation, $new, $relative, $family, $marriage, false, $relation === 'child' ? $pedigree : '');
         }
 
         return $this->written($new, ['family' => $family instanceof GedcomRecord ? $family->xref() : null], 201);
@@ -1003,7 +1213,7 @@ trait WriteActions
             return $this->error(400, 'invalid-relation');
         }
 
-        if ($this->str($body, 'marriageDate') !== '' && !(new Date($this->str($body, 'marriageDate')))->isOK()) {
+        if ($this->str($body, 'marriageDate') !== '' && !GedcomText::dateIsValid(GedcomText::date($this->str($body, 'marriageDate')))) {
             return $this->error(400, 'invalid-date');
         }
 
@@ -1024,12 +1234,28 @@ trait WriteActions
             'father', 'mother' => $family instanceof Family && ($family->husband()?->xref() === $individual->xref() || $family->wife()?->xref() === $individual->xref()),
         };
 
+        // Ab Stufe 48: pedigree - das Verhaeltnis des Kindes zu den Eltern. Ist das Kind schon in der Familie, aendert
+        // Link mit pedigree nur dieses Verhaeltnis (leer entfernt es), statt link-exists zu melden.
+        $pedigree = $this->pedigreeFromBody($body);
+
+        if ($pedigree === null) {
+            return $this->error(400, 'invalid-value');
+        }
+
+        if ($already && $relation === 'child' && $family instanceof Family && array_key_exists('pedigree', $body)) {
+            if (!$this->setPedigree($individual, $family, $pedigree)) {
+                return $this->error(403, 'fact-locked');
+            }
+
+            return $this->written($individual, ['family' => $family->xref()]);
+        }
+
         if ($already) {
             return $this->error(409, 'link-exists');
         }
 
         $marriage = $this->withLocPointers($tree, GedcomText::eventGedcom('MARR', $this->str($body, 'marriageDate'), $this->str($body, 'marriagePlace'), false));
-        $family   = $this->attach($relation, $individual, $relative, $family, $marriage, true);
+        $family   = $this->attach($relation, $individual, $relative, $family, $marriage, true, $relation === 'child' ? $pedigree : '');
 
         return $this->written($individual, ['family' => $family->xref()]);
     }
@@ -1076,7 +1302,7 @@ trait WriteActions
      * $person als Kind/Partner/Vater/Mutter von $relative eintragen - in $family oder einer neuen Familie.
      * $person_chan: bei einer eben angelegten Person gibt es noch nichts, dessen Aenderungsdatum zu setzen waere.
      */
-    private function attach(string $relation, Individual $person, Individual $relative, Family|null $family, string $marriage, bool $person_chan): Family
+    private function attach(string $relation, Individual $person, Individual $relative, Family|null $family, string $marriage, bool $person_chan, string $pedigree = ''): Family
     {
         $tree = $person->tree();
 
@@ -1089,7 +1315,7 @@ trait WriteActions
                     $family = $tree->createFamily("0 @@ FAM\n1 " . $link . ' @' . $relative->xref() . "@\n1 CHIL @" . $person->xref() . '@');
                     $relative->createFact('1 FAMS @' . $family->xref() . '@', true);
                 }
-                $person->createFact('1 FAMC @' . $family->xref() . '@', $person_chan);
+                $person->createFact('1 FAMC @' . $family->xref() . '@' . ($pedigree === '' ? '' : "\n2 PEDI " . $pedigree), $person_chan);
                 break;
 
             case 'spouse':
@@ -1223,12 +1449,13 @@ trait WriteActions
             if ($media === null || !$media->canShow()) {
                 return $this->error(404, 'media-not-found');
             }
+            // Ab Stufe 66: alreadyLinked sagt, ob die Verknuepfung schon bestand (dann aendert sich nichts)
             if (str_contains($record->gedcom(), "\n1 OBJE @" . $media->xref() . '@')) {
-                return $this->written($record, ['media' => $media->xref()]);
+                return $this->written($record, ['media' => $media->xref(), 'alreadyLinked' => true]);
             }
             $record->createFact('1 OBJE @' . $media->xref() . '@', true);
 
-            return $this->written($record, ['media' => $media->xref()]);
+            return $this->written($record, ['media' => $media->xref(), 'alreadyLinked' => false]);
         }
 
         $title = Registry::elementFactory()->make('OBJE:FILE:TITL')->canonical($this->str($body, 'title'));
@@ -1392,7 +1619,7 @@ trait WriteActions
         // Ein Schreibvorgang statt einem je Verknuepfung - also auch nur eine ausstehende Aenderung.
         $lines = ['0 @' . $record->xref() . '@ ' . $record->tag()];
 
-        foreach ($record->facts([], false, Auth::PRIV_HIDE, true) as $fact) {
+        foreach ($record->facts([], false, Compat::hidden(), true) as $fact) {
             if (!in_array($fact, $links, true)) {
                 $lines[] = $fact->gedcom();
             }
@@ -1589,7 +1816,7 @@ trait WriteActions
             return $this->error(404, 'link-not-found');
         }
 
-        $first = $record->facts(['OBJE'], false, Auth::PRIV_HIDE, true)->first();
+        $first = $record->facts(['OBJE'], false, Compat::hidden(), true)->first();
 
         // Ab Stufe 35 auch nach GEDCOM-L: "2 _PRIM Y" an diesem Verweis, an den anderen Verweisen faellt _PRIM weg -
         // so zeigen andere Programme dasselbe Hauptbild wie webtrees (das erste Bild).
@@ -1599,7 +1826,7 @@ trait WriteActions
             return substr($gedcom, 1);
         };
         $schon = $first === $links[0] && strtoupper(trim($links[0]->attribute('_PRIM'))) === 'Y'
-            && $record->facts(['OBJE'], false, Auth::PRIV_HIDE, true)->filter(static fn (Fact $f): bool => $f !== $links[0] && $f->attribute('_PRIM') !== '')->isEmpty();
+            && $record->facts(['OBJE'], false, Compat::hidden(), true)->filter(static fn (Fact $f): bool => $f !== $links[0] && $f->attribute('_PRIM') !== '')->isEmpty();
 
         if ($schon) {
             return $this->written($record);
@@ -1607,7 +1834,7 @@ trait WriteActions
 
         $lines = ['0 @' . $record->xref() . '@ ' . $record->tag()];
 
-        foreach ($record->facts([], false, Auth::PRIV_HIDE, true) as $fact) {
+        foreach ($record->facts([], false, Compat::hidden(), true) as $fact) {
             if ($fact === $first) {
                 $lines[] = $prim($links[0], true);
             }
@@ -1633,7 +1860,7 @@ trait WriteActions
             return [];
         }
 
-        return $record->facts(['OBJE'], false, Auth::PRIV_HIDE, true)
+        return $record->facts(['OBJE'], false, Compat::hidden(), true)
             ->filter(static fn (Fact $fact): bool => $fact->value() === '@' . $media_xref . '@')
             ->values()
             ->all();
@@ -1649,9 +1876,26 @@ trait WriteActions
     private function checkedFactGedcom(array $body, string $old): array
     {
         // Ein Wert der Form @X@ waere fuer GEDCOM ein Verweis auf einen Datensatz, kein Text.
-        foreach (['value', 'place', 'note', 'type'] as $key) {
+        foreach (['value', 'place', 'note', 'type', 'cause', 'age'] as $key) {
             if (GedcomText::looksLikePointer($this->str($body, $key))) {
                 return ['', 'invalid-value'];
+            }
+        }
+
+        // Ab Stufe 46: nameParts - Objekt mit den Feldern aus NAME_PARTS, je Text oder null
+        if (array_key_exists('nameParts', $body)) {
+            if (!is_array($body['nameParts']) || array_is_list($body['nameParts']) && $body['nameParts'] !== []) {
+                return ['', 'invalid-name'];
+            }
+
+            foreach ($body['nameParts'] as $field => $part) {
+                if (!in_array($field, self::NAME_PARTS, true) || $part !== null && !is_string($part)) {
+                    return ['', 'invalid-name'];
+                }
+
+                if (GedcomText::looksLikePointer((string) $part)) {
+                    return ['', 'invalid-value'];
+                }
             }
         }
 
@@ -1671,6 +1915,9 @@ trait WriteActions
      */
     private function buildFactGedcom(array $body, string $old): string
     {
+        // Ab Stufe 46: mit nameParts schreibt der Client die Teile eines Namens selbst; dann leitet der Server nichts
+        // mehr aus dem Wert ab (GIVN, SURN, NSFX, Spitzname) - ein nicht gesendeter Teil bleibt, wie er ist.
+        $has_parts = is_array($body['nameParts'] ?? null);
         if ($old === '') {
             $tag    = strtoupper(GedcomText::line($this->str($body, 'tag')));
             $value  = GedcomText::multiline($this->str($body, 'value'), 2);
@@ -1680,31 +1927,82 @@ trait WriteActions
             $tag      = preg_match('/^1 (\S+)/', $gedcom, $match) === 1 ? $match[1] : '';
             $rest     = substr($old, strlen($gedcom));
 
+            // Ab Stufe 65: andere Ereignisart (geprueft in postFactAction) - nur die erste Zeile aendert sich
+            $new_tag = strtoupper(trim($this->str($body, 'tag')));
+            if ($new_tag !== '' && $new_tag !== $tag && in_array($new_tag, array_merge(...self::TAG_SWITCH_GROUPS), true)) {
+                $gedcom = '1 ' . $new_tag . substr($gedcom, strlen('1 ' . $tag));
+                $tag    = $new_tag;
+            }
+
             if (array_key_exists('value', $body)) {
                 $value  = GedcomText::multiline($this->str($body, 'value'), 2);
+
+                // Spitzname aus der Anzeige: Das Modul zeigt 2 NICK in Anfuehrungszeichen im Namen ("Johannes \"Jan\" de Vries",
+                // siehe recordName). Hatte der gespeicherte Name keine Anfuehrungszeichen, ist ein solcher Teil der Spitzname -
+                // er gehoert nach 2 NICK, nicht in den Namen (bis 1.28.0 landete er im Namen und in GIVN).
+                if ($tag === 'NAME' && !$has_parts && !str_contains($gedcom, '"') && preg_match('/^([^\/]*?)\s*"([^"]*)"\s*([^\/]*)(\/.*)?$/s', $value, $nick_match) === 1) {
+                    $nickname = trim($nick_match[2]);
+                    $value    = trim(trim($nick_match[1]) . ' ' . trim($nick_match[3])) . (($nick_match[4] ?? '') === '' ? '' : ' ' . $nick_match[4]);
+                    $value    = trim($value);
+                    $nick_new = $nickname === '' ? null : $nickname;
+                }
+
                 $gedcom = '1 ' . $tag . ($value === '' ? '' : ' ' . $value);
                 // Fortsetzungszeilen des alten Werts entfernen
                 $rest = (string) preg_replace('/^(\n2 CONT ?.*)+/', '', $rest);
 
                 // GIVN, SURN und NSFX stehen im Namen selbst und werden unten neu gesetzt. Spitzname und Praefixe
                 // (NICK, NPFX, SPFX) lassen sich nicht aus dem Namen ableiten - sie bleiben, wie alles andere darunter.
-                if ($tag === 'NAME') {
+                if ($tag === 'NAME' && !$has_parts) {
                     $rest = (string) preg_replace('/\n2 (GIVN|SURN|NSFX) .*/', '', $rest);
                 }
             }
 
             $gedcom .= $rest;
+
+            if (isset($nick_new)) {
+                $gedcom = preg_match('/\n2 NICK .*/', $gedcom) === 1
+                    ? (string) preg_replace_callback('/\n2 NICK .*/', static fn (): string => "\n2 NICK " . $nick_new, $gedcom, 1)
+                    : $gedcom . "\n2 NICK " . $nick_new;
+            }
         }
 
-        if ($tag === 'NAME' && array_key_exists('value', $body) && preg_match('#^([^/]*)/([^/]*)/(.*)$#s', $this->str($body, 'value'), $match) === 1) {
-            $given = trim($match[1]);
+        if ($tag === 'NAME' && !$has_parts && array_key_exists('value', $body) && preg_match('#^([^/]*)/([^/]*)/(.*)$#s', preg_match('/^1 NAME (.*)/', $gedcom, $line) === 1 ? $line[1] : '', $match) === 1) {
+            // GIVN nie mit einem Teil in Anfuehrungszeichen - der ist ein Spitzname, kein Vorname
+            $given = trim((string) preg_replace('/\s*"[^"]*"\s*/', ' ', $match[1]));
             // Ein vorhandenes Praefix ("Dr.") steht vorn im Namen, gehoert aber nicht zu den Vornamen.
             if (preg_match('/\n2 NPFX (.+)/', $gedcom, $npfx) === 1 && str_starts_with($given, trim($npfx[1]) . ' ')) {
                 $given = trim(substr($given, strlen(trim($npfx[1]))));
             }
-            $insert = ($given === '' ? '' : "\n2 GIVN " . $given) . (trim($match[2]) === '' ? '' : "\n2 SURN " . trim($match[2]))
+            // Ebenso ein Vorsatz ("von", "de la") vor dem Familiennamen: SURN ohne ihn, wie GEDCOM es vorsieht
+            $surname = trim($match[2]);
+            if (preg_match('/\n2 SPFX (.+)/', $gedcom, $spfx) === 1 && str_starts_with($surname, trim($spfx[1]) . ' ')) {
+                $surname = trim(substr($surname, strlen(trim($spfx[1]))));
+            }
+            // _RUFNAME bleibt bewusst stehen, auch wenn er nicht woertlich unter den Vornamen steht: eine korrigierte
+            // Schreibweise ("Heinrich" -> "Hinrich") wuerde ihn sonst still loeschen (tests: GedcomL verliert nichts).
+            $insert = ($given === '' ? '' : "\n2 GIVN " . $given) . ($surname === '' ? '' : "\n2 SURN " . $surname)
                 . (trim($match[3]) === '' ? '' : "\n2 NSFX " . trim($match[3]));
             $gedcom = GedcomText::insertAfterFirstLine($gedcom, $insert);
+        }
+
+        // Namensteile (ab Stufe 46): gesendet = setzen (leer oder null entfernt die Zeile samt Unterzeilen), nicht gesendet = bleibt
+        if ($tag === 'NAME' && $has_parts) {
+            foreach (array_reverse(self::NAME_PARTS, true) as $gedcom_tag => $field) {
+                if (!array_key_exists($field, $body['nameParts'])) {
+                    continue;
+                }
+
+                $part = GedcomText::line((string) $body['nameParts'][$field]);
+
+                if ($part === '') {
+                    $gedcom = (string) preg_replace('/\n2 ' . $gedcom_tag . ' .*(\n[3-9] .*)*/', '', $gedcom);
+                } elseif (preg_match('/\n2 ' . $gedcom_tag . ' .*/', $gedcom) === 1) {
+                    $gedcom = (string) preg_replace_callback('/\n2 ' . $gedcom_tag . ' .*/', static fn (): string => "\n2 " . $gedcom_tag . ' ' . $part, $gedcom, 1);
+                } else {
+                    $gedcom = GedcomText::insertAfterFirstLine($gedcom, "\n2 " . $gedcom_tag . ' ' . $part);
+                }
+            }
         }
 
         if (array_key_exists('place', $body)) {
@@ -1726,9 +2024,17 @@ trait WriteActions
         }
 
         if (array_key_exists('date', $body)) {
-            $date   = strtoupper(GedcomText::line($this->str($body, 'date')));
-            $gedcom = (string) preg_replace('/\n2 DATE.*(\n[3-9] .*)*/', '', $gedcom);
-            $gedcom = GedcomText::insertAfterFirstLine($gedcom, $date === '' ? '' : "\n2 DATE " . $date);
+            $date = GedcomText::date($this->str($body, 'date'));
+
+            if ($date === '') {
+                // Datum geloescht: samt seinen Unterzeilen (3 TIME ...), die ohne Datum nichts bedeuten
+                $gedcom = (string) preg_replace('/\n2 DATE.*(\n[3-9] .*)*/', '', $gedcom);
+            } elseif (preg_match('/\n2 DATE.*/', $gedcom) === 1) {
+                // Nur die Zeile selbst ersetzen - Unterzeilen wie "3 TIME 10:30" bleiben (bis 1.27.0 gingen sie verloren)
+                $gedcom = (string) preg_replace_callback('/\n2 DATE.*/', static fn (): string => "\n2 DATE " . $date, $gedcom, 1);
+            } else {
+                $gedcom = GedcomText::insertAfterFirstLine($gedcom, "\n2 DATE " . $date);
+            }
         }
 
         // Art des Ereignisses (ab Stufe 20), bei der Heirat in webtrees' Form: CIVIL, RELIGIOUS, PARTNERS, COMMON LAW
@@ -1749,6 +2055,28 @@ trait WriteActions
             $gedcom = GedcomText::insertAfterFirstLine($gedcom, $type === '' ? '' : "\n2 TYPE " . $type);
         }
 
+        // Ursache und Alter (ab Stufe 48): "2 CAUS" und "2 AGE" setzen, leer entfernt die Zeile samt Unterzeilen. Das
+        // Alter in webtrees' Schreibweise (72y 3m, CHILD, STILLBORN).
+        foreach (['cause' => 'CAUS', 'age' => 'AGE'] as $field => $sub) {
+            if (!array_key_exists($field, $body)) {
+                continue;
+            }
+
+            $text = GedcomText::line($this->str($body, $field));
+
+            if ($sub === 'AGE' && $text !== '') {
+                $text = Registry::elementFactory()->make('INDI:DEAT:AGE')->canonical($text);
+            }
+
+            if ($text === '') {
+                $gedcom = (string) preg_replace('/\n2 ' . $sub . '( .*)?(\n[3-9] .*)*/', '', $gedcom);
+            } elseif (preg_match('/\n2 ' . $sub . '( .*)?/', $gedcom) === 1) {
+                $gedcom = (string) preg_replace_callback('/\n2 ' . $sub . '( .*)?/', static fn (): string => "\n2 " . $sub . ' ' . $text, $gedcom, 1);
+            } else {
+                $gedcom .= "\n2 " . $sub . ' ' . $text;
+            }
+        }
+
         if (array_key_exists('note', $body)) {
             $note   = GedcomText::multiline($this->str($body, 'note'), 3);
             // Nur die erste eingebettete Notiz ersetzen; Verweise auf Notiz-Datensaetze bleiben. Eine Patenliste
@@ -1766,13 +2094,72 @@ trait WriteActions
         }
 
         // "1 BIRT" ohne alles waere leer - GEDCOM schreibt dafuer "1 BIRT Y".
-        if (in_array($tag, GedcomText::EVENT_TAGS, true) && preg_match('/^1 ' . preg_quote($tag, '/') . '$/', $gedcom) === 1) {
+        if ($this->emptyMeansYes($tag) && preg_match('/^1 ' . preg_quote($tag, '/') . '$/', $gedcom) === 1) {
             $gedcom .= ' Y';
-        } elseif (in_array($tag, GedcomText::EVENT_TAGS, true)) {
+        } elseif ($this->emptyMeansYes($tag)) {
             $gedcom = (string) preg_replace('/^(1 ' . preg_quote($tag, '/') . ') Y(?=\n)/', '$1', $gedcom);
         }
 
         return $gedcom;
+    }
+
+    /**
+     * Ein Ereignis ohne Datum, Ort und Wert schreibt GEDCOM als "1 TAG Y". Fuer die Eintraege der festen Liste gilt,
+     * was immer galt (EVENT_TAGS); alles Weitere (ab Stufe 48: Adoption, Testament, Ehevertrag ...) richtet sich danach,
+     * ob webtrees es als Ereignis fuehrt. EVEN braucht eine Art und bekommt kein Y.
+     */
+    private function emptyMeansYes(string $tag): bool
+    {
+        if (in_array($tag, GedcomText::EVENT_TAGS, true)) {
+            return true;
+        }
+
+        if ($tag === 'EVEN' || in_array($tag, self::ADDABLE_TAGS['INDI'], true) || in_array($tag, self::ADDABLE_TAGS['FAM'], true)) {
+            return false;
+        }
+
+        return Registry::elementFactory()->make('INDI:' . $tag) instanceof AbstractEventElement
+            || Registry::elementFactory()->make('FAM:' . $tag) instanceof AbstractEventElement;
+    }
+
+    /**
+     * Das Kindschaftsverhaeltnis (2 PEDI) aus dem Rumpf: gross geschrieben, einer der Werte von webtrees oder leer.
+     * null, wenn der Wert keiner davon ist.
+     *
+     * @param array<string,mixed> $body
+     */
+    private function pedigreeFromBody(array $body): string|null
+    {
+        $pedigree = strtoupper(trim($this->str($body, 'pedigree')));
+
+        if ($pedigree === '') {
+            return '';
+        }
+
+        return array_key_exists($pedigree, Registry::elementFactory()->make('INDI:FAMC:PEDI')->values()) ? $pedigree : null;
+    }
+
+    /**
+     * Kindschaftsverhaeltnis eines Kindes zu einer Familie setzen: "2 PEDI" an seinem "1 FAMC @F@", leer entfernt es.
+     * Alles andere an der Verknuepfung (Notiz, Quelle) bleibt. false, wenn die Verknuepfung nicht aenderbar ist.
+     */
+    private function setPedigree(Individual $child, Family $family, string $pedigree): bool
+    {
+        $link = $child->facts(['FAMC'], false, null, true)->first(static fn (Fact $fact): bool => trim($fact->value(), '@') === $family->xref());
+
+        if (!$link instanceof Fact || !$link->canEdit()) {
+            return false;
+        }
+
+        $gedcom = (string) preg_replace('/\n2 PEDI( .*)?(\n[3-9] .*)*/', '', $link->gedcom());
+        [$first, $rest] = [...explode("\n", $gedcom, 2), ''];
+        $gedcom = $first . ($pedigree === '' ? '' : "\n2 PEDI " . $pedigree) . ($rest === '' ? '' : "\n" . $rest);
+
+        if ($gedcom !== $link->gedcom()) {
+            $child->updateFact($link->id(), $gedcom, true);
+        }
+
+        return true;
     }
 
     /**

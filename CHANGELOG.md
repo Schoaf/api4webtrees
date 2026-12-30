@@ -5,6 +5,347 @@
 wrong way round. GEDCOM has no rotation, so the file is overwritten with the turned image; the crop of every link to it turns
 along, so each marked frame stays on the same face. Nothing is turned while a link with a crop can't be changed by the user.
 
+## 1.47.0 – 2026-12-15
+**Level 66 – shared notes can be written, sources and repositories merged, a record replaced as GEDCOM text.**
+Two routes. `POST Note` creates a shared note or changes its text. `POST Gedcom` replaces the GEDCOM text of a whole
+record, the counterpart of `GET Gedcom`: for the same users (administrators of the site, editors when the tree shows
+raw GEDCOM), first line unchanged, facts the user cannot see are kept, `hidden-links` when a link the user cannot see
+would be lost.
+Merging. `Merge` also takes two sources or two repositories; previews and `Merges` name the `type`, previews have
+`record1` and `record2`. What a record has only once (title, author, name …) is not suggested twice.
+Fields and parameters. `Source` and `Repository` have `noteFacts` – their notes with `factId`, so that `Fact` and
+`DeleteFact` add, change and remove single notes. `POST Media` with `media` answers `alreadyLinked`. `MediaList` takes
+`q` (title or file name). `Portrait` takes `size` (200, 400, 800).
+Fix. `GET Gedcom` showed the old and the new version of a fact side by side while a change was pending.
+
+## 1.46.0 – 2026-12-14
+**Level 65 – the kind of an event can be changed.**
+A field. `POST Fact` with `factId` takes `tag` and changes the kind of the event – a baptism that is really the birth
+no longer has to be entered again. Allowed within BIRT, CHR and BAPM; DEAT, BURI and CREM; MARR, ENGA and MARB
+(families). Only the first line changes; date, place, sources, notes, media and associates stay. Other changes give
+`invalid-tag`.
+Fix. A place written in the file with a comma at the start or end (`Town, Country,`) is found by `Place` instead of
+`not-found`.
+
+## 1.45.0 – 2026-12-12
+**Level 64 – a place counts its places below, the pedigree names the marriage of the parents.**
+Fields. `Place` has `eventsBelow` and `eventCountsBelow`: the visible events at the place and at all places below it,
+on every level – a country or district often has none of its own. Each entry of `children` has `eventsBelow` too.
+`events` and `eventCounts` are unchanged. In `Pedigree` every ancestor has `parentsMarriage`, date and place of the
+marriage of his or her parents, as `Descendants` has it for the couples below.
+
+## 1.44.0 – 2026-12-12
+**Level 63 – address, phone, e-mail and web address of a repository can be written.**
+Fields. `POST Repository` takes `address` (several lines allowed), `phone`, `email` and `www` – what `GET Repository`
+has returned since level 55: sent = set, empty = remove, left out = untouched. When changing, `name` may now be left
+out if one of these fields is sent. Only the first line of its kind is replaced; further phone numbers, structured
+address lines, notes and everything else of the record stay as they are. A changed name now stays in its place in the record
+instead of moving to the end.
+
+## 1.43.0 – 2026-12-12
+**Level 62 – recent changes for visitors, the FAQ page, `canEdit` at the family.**
+A field in `Home`, a route and a field. `Home` now has `recentChanges`: the block “Recent changes” of the home page
+with the manager's settings (period, order, whether user and time are shown) – every record once, only records the
+viewer may see, `null` when the block is not on the page. `GET Faq` returns the entries of the webtrees page “FAQ” in
+the order of the page; `faq-disabled` where the module is not available to the user. `Family` has `canEdit`, as
+`Individual` always had.
+
+## 1.42.0 – 2026-12-11
+Level 61 in one release: what a client still lacked to read a tree the way webtrees shows it – six new read routes
+(`Search`, `Submitters`, `Submitter`, `Stories`, `Reports`, `Home`), the rest of the statistics page, and some fields.
+Everything is additive – existing answers keep their fields.
+
+**Level 61 – a shared note at an event names its identifier.**
+A field. Every fact now has `noteXrefs`, in the order of `notes`: the identifier of the shared note when the note hangs
+at the event as a link (`2 NOTE @N1@`), else `null`. So far only a note at the record itself (`1 NOTE @N1@`) named it
+(`noteXref`); from an event a client could not link to `GET Note`.
+
+**Level 61 – the rest of the statistics page.**
+A parameter. `GET Statistics?part=individuals|families|other` returns what the totals of level 59 left out, in the
+three parts in which webtrees loads its page: first and last birth and death, lifespans (average and per century), the
+oldest individuals, the oldest living ones (members only, as in webtrees) and the most common given names; first and
+last marriage and divorce, youngest and oldest age at marriage and its average per century, children per family
+(distribution, per century, largest families);
+events in total, media by type, records with sources and the most common places and countries. Counted as on the page
+of webtrees – the whole tree; a record the viewer may not see is not named. Not part of it: length of the marriages,
+age difference between spouses and families with the most grandchildren, which webtrees offers only as finished HTML. Also
+not part of it: age of the parents and age difference between siblings – webtrees' queries for them take minutes on
+a tree of 10,000 individuals.
+
+**Level 61 – the searches of webtrees.**
+A route. `GET Search` offers the three searches of webtrees, done by its own search service: `mode=general` finds the
+words of `q` in individuals and families and, named in `in`, in sources, repositories, notes and `_LOC` records;
+`mode=phonetic` finds individuals whose given name, surname or place sounds alike (Russell or Daitch-Mokotoff);
+`mode=advanced` searches by the fields of the page “Advanced search”, with the same modifiers for names and dates;
+`mode=fields` lists these fields and modifiers with their labels for a form of one's own. A record is found only
+through text the viewer may see. Searches by visitors go to the search log of webtrees, as from its own pages.
+`Individuals?q=` stays as it is.
+
+**Level 61 – submitters, stories, historic events.**
+Three routes and a field. `GET Submitters` lists the submitters (`SUBM`) the viewer may see, `GET Submitter?xref=` returns
+one with address, notes and the individuals and families that refer to it. `GET Stories` returns the texts of the
+webtrees module “Stories” – the list of the tree or, with `xref`, the stories of an individual with their text – where
+the module is available to the user (`stories-disabled` otherwise). `GET Individual` has `historicEvents`: the events
+that webtrees' “Historic events” modules mix into the life of the individual, when the site has enabled one.
+
+**Level 61 – parents in the list of individuals.**
+A parameter. `Individuals?parents=1` adds `fatherXref` and `motherXref` to each individual. Together with `surname` a
+client can arrange the bearers of a name into branches itself, like the webtrees list “Branches”.
+
+**Level 61 – news and HTML blocks of the home page.**
+A route. `GET Home` returns what the manager wrote on the home page of the tree: the articles of the block “News” and
+the HTML blocks, as webtrees shows them to the user.
+
+**Level 61 – the reports and what they ask for.**
+A route. `GET Reports` lists the reports webtrees offers the user in the tree, each with title, description and its
+inputs – name, label, type, what a text field expects (individual, family, source, date), default and the options of
+a select – read from the report's template as the page “Report setup” does. webtrees itself generates the report
+(`runUrl`); the route is for a form of one's own.
+
+**Level 61 – coordinates at the event in every summary.**
+`birth.place`, `death.place`, `chr.place`, `buri.place` of an individual summary and `marriage.place` of a family now
+carry the coordinates written at the event itself (`3 MAP`) when it has them, and only otherwise those of webtrees'
+geographic data – as the webtrees pedigree map does. Before, a summary knew only the geographic data.
+
+## 1.41.0 – 2026-12-10
+Levels 54 to 60 in one release: seven new read routes, and two fixes for trees imported from Heredis. Everything is
+additive – existing answers keep their fields.
+
+**Level 60 – the GEDCOM text of a record, for viewing.**
+A route. `GET Gedcom?xref=` returns one record of the tree as GEDCOM text – an individual, family, source, repository,
+shared note, media object or any other record. Who gets it is decided as in webtrees: administrators of the site
+always, and – when the tree preference “Allow users to see raw GEDCOM records” is on – everyone who may edit the
+record; all others get `gedcom-hidden`. `Info.trees[].showGedcom` tells a client in advance. webtrees itself filters
+the text for the viewer, as it does in an export: lines and links to records the viewer may not see are left out.
+Read only – writing stays with the write routes.
+
+**Level 59 – statistics of the tree.**
+A route. `GET Statistics` returns the numbers of the webtrees chart “Statistics”: individuals by sex and
+living/deceased, births, deaths, marriages and divorces as totals and per century, families and children per family,
+records by kind. It counts with webtrees' own counting class and so exactly as the chart does – all records of the
+tree, also those the viewer may not see; no individual is named. The route answers only when the chart is available to
+the user. Not part of it yet: lifespans, the lists of the oldest individuals and largest families, common given names
+and places; the most common surnames come from `Individuals?surnames=1` (level 51).
+
+**Fixed: a place whose name consists of digits only broke the place routes.** With a place such as `62513` in the tree
+(a postal code as place name, e.g. after an import from Heredis), `Places?list=1`, `Place`, `POST Place`, `PlaceRename`
+and every `POST Fact` with a place answered HTTP 500 – in wtWin the whole place window stayed empty. PHP turns such a
+name into a number when it is used as an array key.
+
+**Names without a space before the surname.** Some programs write `1 NAME Benoit Joseph/PRUVOST/`; webtrees only removes
+the slashes and shows “Benoit JosephPRUVOST”. `name` now carries the missing space (“Benoit Joseph PRUVOST”), for
+individuals and in the names of families. The data stay as they are; names in Chinese, Japanese or Korean script are
+not touched.
+
+**Level 58 – calendar: the events of a day, a month or a year.**
+A route. `GET Calendar` answers like the calendar of webtrees and with its functions: `view=day` the anniversaries that
+fall on a day, `view=month` the same for every day of a month (events without a valid day under `day: 0`), `view=year`
+the events that took place in a year. `events` chooses the kinds of event, `of=living` or `of=recent` and `sex` narrow
+it down as the filters of webtrees do. The entries have the form of `Anniversaries`, with `day` instead of `inDays`.
+Day and year view return at most 1000 entries. The month view limits each day to 40 instead, so that a month in a
+large tree stays complete to its last day; `perDay` names the full number of every day and `view=day` returns the
+whole day. `total` and `more` tell whether there were more. `Anniversaries` itself is unchanged.
+
+**Level 57 – shared notes.**
+Two routes. `GET Notes` lists the shared notes like the webtrees list “Shared notes”: identifier, first line and how
+many individuals, families, sources and media objects refer to each. `GET Note` returns one note with its whole text
+and the records that refer to it, each kind limited to what the viewer may see and to 1000 entries.
+
+**Level 56 – list of families.**
+A route. `GET Families` lists the families like the webtrees list “Families”, 50 per page: both spouses as individual
+summaries, the marriage and the number of children the viewer may see. `surname` limits it to the families in which
+the husband or the wife has this surname, the same choice as `Individuals?surname=`. The age at marriage is not part of
+the answer; a client works it out from `birth.date.jd` of a spouse and `marriage.date.jd`.
+
+**Level 55 – a single repository; a source names all its repositories.**
+A route and a field. `GET Repository` returns one repository (archive): name, address, phone, e-mail, web address,
+notes and the sources that refer to it, sorted by title and in the form of `Sources` (at most 1000, `moreSources`).
+In `Sources` each source now has `repositories`, as `Source` already did: all its repositories as `{xref, name,
+callNumber}`. `repository` and `callNumber` still name only the first – so far a client could not tell from the
+list that a source is kept in a second archive.
+
+**Level 54 – all possible relationships between two individuals.**
+A parameter and three fields, no new route. `GET Relationship` with `recursion` (0–99) also finds detours, as “Find all
+possible relationships” in the webtrees chart does: the number of families the search may avoid at the same time. The
+tree's setting for the relationship chart limits it; without the parameter the answer is as before (the shortest
+paths, at most 5). With detours up to 20 paths come back, the shortest first, in the order of the chart; `more` tells
+that there are further ones or that the search stopped at its limit (200 searches – each avoided combination of
+families is a search through the whole tree). The answer names the `recursion` used and `maxRecursion`, the highest value the tree
+allows – a client offers the choice only when it is above 0. The description of the route no longer promises a
+`label` per step; there never was one, the step names its `relation`.
+Each step also has `birthOrder`: between siblings `older`, `younger` or `twin`, as the chart writes it at the line
+(“elder brother”, “younger sister”, “twin sister”) – by the same rule: birth, else baptism; twins when the dates are
+less than two days apart and both name a day. `null` for all other steps, without dates or when the dates overlap.
+
+## 1.34.0 – 2026-12-09
+**Level 53 – administrative identifier and further names of a place can be written; a media object names its families and sources.**
+Fields only. `POST Place` accepts `adminId` with `adminIdType` and writes the GEDCOM-L line `1 _AIDN` with `2 TYPE`
+(German AGS, French INSEE code …) in the `_LOC` record. Only the value of the latest identifier of this type changes; its
+date and sources and identifiers of other types stay. Without one of this type a new one is added, an empty `adminId`
+removes those of this type. Reading (`adminIds`, level 34) is unchanged.
+`otherNames`, a list of `{value, date?, lang?, abbr?}`, replaces the `1 NAME` lines after the first one – earlier names
+with their period, names in other languages. The first name, under which the place stands in the tree, stays; a further
+name whose value is unchanged keeps its sources and notes. Reading (`names`, level 34) is unchanged.
+`GET MediaObject` also names the `families` (`xref`, `name`, `husband`, `wife`) and `sources` (`xref`, `title`) the media
+object is linked to, as the media page of webtrees does – the page of a parish register belongs to its source, not to
+an individual. Only records the user may see, at most 1000 each.
+
+## 1.33.0 – 2026-12-08
+**Level 52 – age and relationship of godparents and witnesses, the event of a citation, notes of a media object.**
+Fields only. Each entry of `associates` names `age` (age at the event, as webtrees words it; null without both dates)
+and `relationships` (to the individual, for a family event to both spouses: `xref` and `name`, e.g. “aunt”; empty when
+the relationship chart is not available to the user or the associate is private). A citation names `event` with `tag`,
+`label` and `role` (`3 EVEN`, `4 ROLE`), else null. Every media file carries `notes`, the notes of its media object.
+1.32.0 was tagged but not released; its changes (level 51) are part of this version.
+
+## 1.32.0 – 2026-12-08
+**Level 51 – surnames with counts, when the tree was last changed, where birth and death dates come from.**
+No new route, only fields and parameters. `GET Individuals` with `surnames=1` answers with `total` and `surnames` (each
+`surname` and `count`; main name only, and only individuals whose name the user may see), with `surname` it lists the
+individuals of exactly this surname. `GET Info` names per tree `updated`, the time of the last accepted change, else the
+date in the GEDCOM header – what webtrees shows as “last updated”. In every individual summary `birth.tag` and
+`death.tag` name the event the date comes from (`BIRT`, else `CHR`, `BAPM`; `DEAT`, else `BURI`, `CREM`). Without the
+new parameters nothing changes for existing clients.
+
+## 1.31.0 – 2026-12-07
+**Level 48 to 50 – further names, every kind of event, cause and age, relationship to parents, nickname when adding, part of the tree as GEDCOM.**
+Level 49: `POST AddIndividual` accepts `nickname`, written as `2 NICK` below the name like webtrees' own form does.
+Level 50: new route `POST Extract` – the individuals and families in `xrefs`, the families linking them and the sources, notes, media,
+repositories and locations they refer to, as a GEDCOM file or GEDZIP with the media files; privacy and removed links as in
+webtrees' clippings cart, which need not be enabled.
+`GET Tags` with `all=1` continues the short list with everything else webtrees knows for an individual or a family
+(adoption, first communion, will, property, marriage contract …), each entry with `common`; left out are entries with
+their own way (name, sex, citations, associates, links, media, tasks), LDS ordinances, identifiers of other systems and
+pointers. For `INDI` it also returns `nameTypes` and `pedigrees` as `{value, label}` from webtrees. A further name is a
+`NAME` fact added with `POST Fact` (`type`: `BIRTH`, `MARRIED`, `AKA`, `ESTATE` …); `POST DeleteFact` deletes further
+names and refuses the last one (`last-name`). `POST Fact` accepts `cause` and `age` (`2 CAUS`, `2 AGE`), facts return
+them as stored. An event of the full list without date, place or value is written as `1 WILL Y`. `pedigree` (`2 PEDI`
+at `1 FAMC`: `BIRTH`, `ADOPTED`, `FOSTER` …) is returned with each entry of `parentFamilies` and each child of a family;
+`POST AddIndividual` and `POST Link` accept it for a child, and `Link` with `pedigree` on an existing child changes only
+this relationship. `GET Info` names per tree `formatText` (`markdown` or empty), the tree's setting for showing notes
+as Markdown or plain text. Without `all=1` and without the new fields nothing changes for existing clients.
+
+## 1.30.0 – 2026-11-24
+**Level 47 – device token: apps stay signed in.** webtrees sets no session lifetime; where PHP's session clean-up runs
+(e.g. Synology Web Station), a session ends after `session.gc_maxlifetime` – 24 minutes by default – and an app asked for
+the password at every start. New route `POST Device`: signed in, `{deviceName}` issues a token for the device; with
+`{deviceToken}` – signed in or not – the session is signed in as the token's user and the answer carries the next token.
+`POST Pair` issues one too when `deviceName` is sent (`deviceToken`, otherwise `null`). `POST DeviceDelete` disconnects
+a device. The token changes with every use, the one before stays valid for 2 minutes, an older one disconnects the device
+and is logged; it ends after 90 days without use and when the password changes. The server stores only a hash, as a user
+setting per device (no new table). The page “App” lists the connected devices with “Disconnect”. A token signs in and
+nothing more – what another module demands of a new session (second factor) still applies. Errors: `device-invalid`,
+`device-expired`, `device-revoked`, `device-busy`. Nothing changes for clients that do not use it.
+
+## 1.29.0 – 2026-11-17
+**Level 46 – write the parts of a name (issue #28).** `POST Fact` on a `NAME` fact also accepts `nameParts`
+`{prefix, given, nickname, surnamePrefix, surname, suffix, callName}`, written as stored (`NPFX`, `GIVN`, `NICK`, `SPFX`,
+`SURN`, `NSFX`, `_RUFNAME`). A part that is sent is set, one sent as `null` or empty removes its line (with sub-lines), a
+part that is not sent stays as it is. With `nameParts` the server derives nothing from `value`, so a client can change the
+displayed name and the parts each on their own – e.g. `Hans /Beispiel/` with `{surname: "Beispiel"}` keeps `GIVN Hans Peter
+Josef`. Without `nameParts` writing works as before (`GIVN`, `SURN`, `NSFX` come from the value). Invalid `nameParts`:
+`invalid-name`; a part of the form `@X@`: `invalid-value`. Also for a new `NAME` fact.
+
+## 1.28.1 – 2026-11-16
+**Fix – writing a name through `value` (route Fact).** With `2 SPFX von` a name `/von Berg/` was stored as `SURN von Berg`;
+now `SURN Berg`, as GEDCOM intends (the prefix before the given names, NPFX, was already handled). A nickname in quotes –
+the way the module shows `2 NICK` in names (`Johannes "Jan" de Vries`) – ended up in the name and in `GIVN` when an app
+sent the shown name back; now `GIVN` never contains a quoted part, and if the stored name had no quotes, the quoted part
+goes to `2 NICK` (added or replaced) instead of into the name. `_RUFNAME` stays as before, also when it is no longer
+literally among the given names – a corrected spelling (Heinrich → Hinrich) must not drop it.
+
+## 1.28.0 – 2026-11-16
+**Level 45 – all parts of every name (issue #27).** Each `NAME` fact now has `nameParts` `{prefix, given, nickname,
+surnamePrefix, surname, suffix, callName}`: the lines `2 NPFX`, `GIVN`, `NICK`, `SPFX`, `SURN`, `NSFX` and `_RUFNAME` as
+stored, `null` where a line is missing – for every name (birth name, married name …), not only the first. Until now these
+lines were left out of `details` because they were meant to have fields of their own, which never existed; only
+`given`/`surname` of the primary name were available on the person. Other facts have `nameParts: null`.
+
+**Level 44 – uncertain dates (app4webtrees#44).** Every individual (in `Individual`, lists, families and place answers)
+has `lifespanGedcom` `{birth, death}`: the dates behind `lifespan` as stored, e.g. `ABT 1865` or `BET 1915 AND 1918`
+(`null` where there is none; same choice and privacy as webtrees' lifespan). `lifespan` shows only the years, so a client
+can now mark uncertain ones. In `Individual`, `person.birth.date` and `person.death.date` also carry `gedcom`. A date that is
+only text in brackets (`(about 1900)`) is now accepted when writing and comes back with that text, `year` 0 and `jd` 0.
+
+**Fix – text in dates was written in capitals.** Writing a date (Fact, Citation, AddIndividual, AddSpouse) capitalised
+all of it, so `INT 1900 (shortly after New Year)` became `(SHORTLY AFTER NEW YEAR)`. Now only keywords, months and
+calendar escapes are capitalised; text in brackets stays as entered. Lower-case input such as `abt 1865` is now accepted
+in AddIndividual and AddSpouse as well.
+
+**Fix – changing a date dropped its sub-lines.** Changing the date of a fact through `Fact` removed `3 TIME` and other
+lines under `2 DATE`; they now stay. An empty date removes the date together with its sub-lines, as before. The date of a
+citation keeps its sub-lines in the same way.
+
+## 1.27.0 – 2026-11-14
+**Runs on webtrees 2.2.6 and on the development state of 2.3.** Tested against webtrees main of 2026-11-04 (2.3.0-dev);
+2.3 is not released and may still change. webtrees main removed or retyped several things
+the module used: `Auth::PRIV_*` and `Individual::sex()` became enums (`AccessLevel`, `Sex`), `I18N::comparator()`,
+`I18N::activeLocales()`, `Fact::sortFacts()`, `ImageFactory::thumbnailNeedsWatermark()` and the calendar `ESCAPE` constants
+are gone, the control-panel request handlers moved, Intervention Image is no longer bundled, and the `response()` helper
+takes an enum status code. All version switches live in the new `src/Compat.php`; each one checks at run time what the
+installation offers, so the same ZIP works on both versions. The portrait crop uses GD directly when Intervention Image
+is missing. No change to the API.
+
+**Behaviour change, also on 2.2.6:** when webtrees itself rejects a request to the module before the module sees it
+(an `HttpException`), the module now answers with JSON like all its other errors instead of letting webtrees render its
+HTML error page. A tree that does not exist or that the user may not see gives `{"ok": false, "error": "not-found",
+"status": 404}` (a guest cannot tell whether a private tree exists); an unknown action gives `not-found` as well, other
+rejections `bad-request` 400 or `forbidden` 403 with webtrees' status. Apps that parsed the HTML page (none known) must read the JSON.
+
+**Fix:** the notes of a source that point to a note record (`1 NOTE @N1@`) came as the raw pointer instead of the note's
+text in `Source` (missing class import). Test added.
+
+The test setup (`tests/umgebung.py`) now sends a `base_url` to the setup wizard, which webtrees main requires.
+
+## 1.26.0 – 2026-11-11
+**Level 43 – calendar of a date (issue #43).** Every `date` object now has `calendar` – the calendar the date is written in
+(`gregorian`, `julian`, `jewish`, `french`, `hijri`, `jalali`, `roman`). `Anniversaries` also gives `date.gedcom`, the
+date as stored (`@#DHEBREW@ 15 TSH 5700`). webtrees already finds an event on the day it falls in any calendar, so a
+person with the same event in two calendars appeared twice and an app could not tell the entries apart. No new route;
+older clients ignore the extra fields.
+
+**Who sees the app note and the footer link (issue #26).** The settings have a choice *Show the note and the footer
+link to*: all signed-in users (default, as before), editors and above, moderators and above, managers and above,
+administrators only, or nobody. For a site where only a few people use the apps, the others no longer see app
+promotion. Only the display changes: the “App” page stays reachable, and who may use the apps is still set by the
+rights in webtrees. Not an API change.
+
+## 1.25.1 – 2026-11-01
+**Documentation only – the module code is the same as 1.25.0** (it still reports `1.25.0`; no new ZIP, keep using
+`api4webtrees-v1.25.0.zip`). `docs/openapi.json` described several answers too narrowly: the response schemas are
+derived from real answers, and the small test tree never had coordinates at most places, occupations of children,
+or a pedigree without siblings – so those fields were documented as “always `null`” or as required. Answers from an
+ordinary tree failed the schema although nothing was wrong. Now a field only ever seen empty has no type
+restriction, and the schemas are derived from the test tree **and** the demo tree Falkenrath 1.7 (CC0, 492
+individuals). The new schema is stricter elsewhere (more required fields, more closed objects). `openapi.json`
+has `info.version` 1.25.1 and `info.x-module-version` 1.25.0. No change to any answer or to the API level (42).
+
+## 1.25.0 – 2026-10-30
+**Level 42 – Messages:** webtrees' own messaging as JSON, so an app has an inbox and can share a record with a fellow
+researcher as a message with the link. `GET Messages` lists the signed-in user's inbox (50 per page): `text` is the
+message alone (webtrees stores the mail wording around it), `url` the page it was sent from, `links` every record of
+this server mentioned in text or URL, resolved to `type` and `xref` (`null` when the reader may not see it), and
+`recipients` the users one can write to – the list of the “Messages” block, without accounts that have no contact
+method (webtrees would deliver nothing to them). `POST Messages {to, subject?, body, url?}` sends through webtrees'
+MessageService as the signed-in user (internal, e-mail or both, as the recipient chose; no broadcast). `POST
+MessageDelete {ids}` deletes own messages. `Info.user.messages` counts the inbox. Errors `missing-to`, `unknown-user`,
+`contact-none`, `missing-body`, `send-failed`, `missing-ids`.
+
+## 1.24.0 – 2026-10-29
+API level 41.
+**“App” page:** only the first app for the visitor's device is open, the others fold to one line each – as documented
+since 1.10. Before, every app for the device was open, which made the page long on Android with two apps.
+**Search finds nicknames:** `GET Individuals?q=` also matches the nickname (`2 NICK`) of a name – “Piet” finds Pieter
+Bakker when his nickname is only recorded as NICK, as Dutch call names usually are. webtrees' own name index does not
+contain nicknames, so the module checks the GEDCOM text as well. No new field or parameter (app4webtrees #24).
+**Store badges:** the Google Play badge had a transparent margin of a sixth on every side and looked smaller than the
+App Store badge at the same height; it now has none, and both are equally high.
+**“App” page:** the note recommending the browser now shows on every device without an app the administrator left on
+(before only on Apple devices). It no longer names a computer or an Android phone, which may be switched off too, but
+points to the apps for other devices – and only if there are any.
+**Level 41 – `Info.user.language`:** the language the signed-in user chose under “My account” (`de`, `en-GB` …; empty for
+visitors and without a choice of their own) – so an app can start in the user's webtrees language on the first sign-in.
+
 **API levels 38 to 40.** **Level 38 – Crop of a media link** (GEDCOM 7 `2 CROP` with `TOP`, `LEFT`, `HEIGHT`, `WIDTH` in pixels): the part of
 an image that shows one person – each linked person can have their own part of the same group photo, the file stays
 unchanged. `Individual` gives each media entry `crop` (`{top, left, height, width}` or `null`); the new `POST MediaCrop`

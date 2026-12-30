@@ -9,6 +9,7 @@ use Fisharebest\Webtrees\DB;
 use Fisharebest\Webtrees\Elements\CustomElement;
 use Fisharebest\Webtrees\Gedcom;
 use Fisharebest\Webtrees\GedcomRecord;
+use Fisharebest\Webtrees\Http\Exceptions\HttpException;
 use Fisharebest\Webtrees\Http\RequestHandlers\ModuleAction;
 use Fisharebest\Webtrees\I18N;
 use Fisharebest\Webtrees\Module\AbstractModule;
@@ -37,6 +38,7 @@ use function is_file;
 use function is_string;
 use function json_decode;
 use function preg_match;
+use function preg_quote;
 use function response;
 use function str_contains;
 use function str_starts_with;
@@ -58,6 +60,8 @@ use function strtolower;
  *   src/JsonBuilders.php  Bausteine der JSON-Antworten
  *   src/MergeActions.php  Personen zusammenfuehren mit Vorschau, Protokoll und Rueckgaengig
  *   src/TaskActions.php   Forschungsaufgaben, Reihenfolge, Aenderungsverlauf (Stufe 30)
+ *   src/MessageActions.php Nachrichten: Posteingang, Senden, Loeschen ueber webtrees' Nachrichtensystem (Stufe 42)
+ *   src/DeviceActions.php Geraete-Token: angemeldet bleiben, auch wenn der Server die Sitzung aufraeumt (Stufe 47)
  *   src/GedcomText.php    reine GEDCOM-Textfunktionen (bauen, pruefen, entschaerfen)
  */
 class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface, ModuleConfigInterface, ModuleFooterInterface, MiddlewareInterface
@@ -72,6 +76,14 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     use PlaceActions;
     use MergeActions;
     use TaskActions;
+    use MessageActions;
+    use DeviceActions;
+    use ExtractActions;
+    use StatisticsActions;
+    use SearchActions;
+    use SubmitterActions;
+    use ReportActions;
+    use HomeActions;
 
 
     // webtrees benennt ein eigenes Modul nach seinem Ordner ("_api4webtrees_") - was setName() im Modul sagt,
@@ -79,7 +91,7 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     // unter diesem Namen liegen bei Bestandsinstallationen noch die Einstellungen (siehe boot()).
     public const string OLD_MODULE_NAME = '_webtreesand-api_';
     // Was welche Stufe gebracht hat, steht in docs/API.md (Spalte "since") und in CHANGELOG.md.
-    public const int    API_VERSION = 40;
+    public const int    API_VERSION = 66;
 
     /** Benutzereinstellung je Baum: die Merkliste als Liste von Personenkennungen. */
     private const string BOOKMARKS_PREF = 'api4webtrees_bookmarks';
@@ -112,15 +124,29 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     // Moduleinstellung: Apps aus src/Apps.php, die der Verwalter abgeschaltet hat (Kennungen mit Komma). Leer = alle an.
     private const string APPS_OFF_SETTING   = 'apps_off';
 
+    // Moduleinstellung: wer den Hinweis oben auf der Seite und den Fusszeilen-Link zur Seite "App" sieht (Issue #26).
+    // Leer = alle angemeldeten Benutzer, sonst die Mindestrolle im Baum oder "none".
+    private const string HINT_ROLE_SETTING  = 'hint_role';
+    private const array  HINT_ROLES         = ['', 'editor', 'moderator', 'manager', 'admin', 'none'];
+
     private const int PAGE_SIZE           = 50;
     private const int MEDIA_PAGE_SIZE     = 60;
     private const int PLACES_LIMIT        = 20;
     // Jahrestage je Abruf (die Apps zeigen 8); mehr meldet "more": true.
     private const int ANNIV_LIMIT         = 100;
+    // Kalender (Tag, Monat, Jahr): hoechstens so viele Eintraege je Antwort, total nennt alle
+    private const int CALENDAR_LIMIT      = 1000;
+    // Monatsansicht: hoechstens so viele Eintraege je Tag - sonst fehlten bei einer Grenze je Antwort die spaeten Tage ganz
+    private const int CALENDAR_DAY_LIMIT  = 40;
     private const int MAX_PEDIGREE_GEN    = 12;
     private const int MAX_DESCENDANTS_GEN = 10;
     // Relationship: so viele gleich kurze Wege hoechstens (Ahnenschwund kann viele ergeben)
     private const int MAX_RELATIONSHIP_PATHS = 5;
+    // ... und so viele Wege hoechstens, wenn auch Umwege gesucht werden (recursion > 0)
+    private const int MAX_RELATIONSHIP_DETOUR_PATHS = 20;
+    // ... und so viele Suchlaeufe hoechstens: jede gesperrte Kombination von Familien ist eine Suche ueber den ganzen
+    // Baum. Im Demo-Baum Falkenrath (492 Personen) brauchten 400 zufaellige Paare hoechstens 85, im Mittel 11.
+    private const int MAX_RELATIONSHIP_SEARCHES = 200;
     // Export: Datensaetze je Seite (Personen und Familien zusammen)
     private const int EXPORT_PAGE_SIZE = 250;
     // Source und Place: so viele Personen bzw. Familien hoechstens je Antwort ("more..." nennt den Rest)
@@ -139,6 +165,10 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     private const int ACCEPT_ALL_LIMIT = 10000;
     // Bilder: Vorschau in Listen (quadratisch zugeschnitten) und in der Medienansicht (eingepasst), Kantenlaenge in Pixeln
     private const int THUMB_SIZE   = 200;
+    // Ab Stufe 66: die Kantenlaengen, die Portrait mit ?size liefert
+    private const array PORTRAIT_SIZES = [200, 400, 800];
+    // Fehlercodes, wenn webtrees selbst eine Anfrage an das Modul abweist (HttpException) - sonst "http-error"
+    private const array HTTP_ERROR_CODES = [400 => 'bad-request', 403 => 'forbidden', 404 => 'not-found', 405 => 'method-not-allowed'];
     private const int PREVIEW_SIZE = 400;
     // Art eines Mediums (OBJE:FILE:FORM:TYPE), wie webtrees sie zur Auswahl stellt
     private const array MEDIA_TYPES = ['photo', 'document', 'certificate', 'book', 'newspaper', 'card', 'map', 'tombstone', 'audio', 'video', 'electronic', 'film', 'fiche', 'magazine', 'manuscript', 'painting', 'other'];
@@ -151,6 +181,19 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     private const array ADDABLE_TAGS = [
         'INDI' => ['BIRT', 'CHR', 'BAPM', 'CONF', 'DEAT', 'BURI', 'CREM', 'OCCU', 'RESI', 'EDUC', 'GRAD', 'RELI', 'NATI', 'TITL', 'EMIG', 'IMMI', 'NATU', 'CENS', 'RETI', 'EVEN', 'FACT', 'NOTE'],
         'FAM'  => ['MARR', 'ENGA', 'MARB', 'DIV', 'CENS', 'RESI', 'EVEN', 'NOTE'],
+    ];
+
+    // Ab Stufe 65: POST Fact mit factId und tag wechselt die Ereignisart, aber nur innerhalb einer dieser Gruppen -
+    // alles unter der ersten Zeile (Datum, Ort, Quellen, Notizen, Medien, Beteiligte) bleibt.
+    private const array TAG_SWITCH_GROUPS = [['BIRT', 'CHR', 'BAPM'], ['DEAT', 'BURI', 'CREM'], ['MARR', 'ENGA', 'MARB']];
+
+    // Ab Stufe 48 (Tags mit all=1): was webtrees an Person und Familie sonst noch kennt, kommt dazu - ausser dem, was
+    // einen eigenen Weg hat (Name, Geschlecht, Quelle, Beteiligte, Sperre, Verknuepfungen, Medien, Aufgaben), den
+    // Ordinanzen der Mormonen und den Kennnummern fremder Systeme. Verweise auf andere Datensaetze (ALIA, SUBM ...)
+    // fallen ueber ihre Elementklasse heraus.
+    private const array TAGS_NOT_OFFERED = [
+        'NAME', 'SEX', 'SOUR', 'ASSO', '_ASSO', 'RESN', 'SNOTE', 'FAMS', 'FAMC', 'HUSB', 'WIFE', 'CHIL', 'OBJE', 'CHAN',
+        '_UID', 'UID', '_TODO', '_WT_OBJE_SORT', 'BAPL', 'CONL', 'ENDL', 'SLGC', 'SLGS', 'AFN', 'RFN', 'RIN', 'SSN',
     ];
 
     public function __construct()
@@ -246,7 +289,7 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
 
     public function customModuleVersion(): string
     {
-        return '1.23.0';
+        return '1.47.0';
     }
 
     public function customModuleLatestVersionUrl(): string
@@ -309,7 +352,7 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     {
         $tree = Validator::attributes($request)->treeOptional();
 
-        if ($tree === null || !Auth::check() || !$this->treeEnabled($tree)) {
+        if ($tree === null || !Auth::check() || !$this->treeEnabled($tree) || !$this->hintVisible($tree)) {
             return '';
         }
 
@@ -330,6 +373,36 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
             'pc_app'    => Apps::matching($apps, $device, 'pc')[0] ?? Apps::kind($apps, 'pc')[0] ?? null,
             'phone_app' => Apps::matching($apps, $device, 'phone')[0] ?? Apps::kind($apps, 'phone')[0] ?? null,
         ]);
+    }
+
+    /**
+     * Sieht der angemeldete Benutzer Hinweis und Fusszeilen-Link? Nur Anzeige - die Seite "App" und die Schnittstelle
+     * bleiben fuer alle erreichbar, die Rechte regelt webtrees.
+     */
+    private function hintVisible(Tree $tree): bool
+    {
+        return match ($this->getPreference(self::HINT_ROLE_SETTING)) {
+            ''          => true,
+            'editor'    => Auth::isEditor($tree),
+            'moderator' => Auth::isModerator($tree),
+            'manager'   => Auth::isManager($tree),
+            'admin'     => Auth::isAdmin(),
+            default     => false,
+        };
+    }
+
+    /**
+     * Nennt die Adresse einen Stammbaum, z. B. .../module/_api4webtrees_/Individuals/<tree>?
+     */
+    private function routeNamesTree(ServerRequestInterface $request): bool
+    {
+        $route = Validator::queryParams($request)->string('route', '');
+
+        if ($route === '') {
+            $route = $request->getUri()->getPath();
+        }
+
+        return preg_match('#/module/' . preg_quote($this->name(), '#') . '/[^/]+/[^/]+#', $route) === 1;
     }
 
     /**
@@ -371,7 +444,24 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
             }
         }
 
-        return $handler->handle($request);
+        try {
+            return $handler->handle($request);
+        } catch (HttpException $e) {
+            if ($request->getAttribute('module') !== $this->name()) {
+                throw $e;
+            }
+
+            // webtrees weist die Anfrage ab, bevor das Modul sie sieht - als JSON wie alle anderen Fehler des Moduls,
+            // nicht als HTML-Seite (die ab 2.3 einen Anmelde-Link samt Anfrage-URL enthaelt).
+            // Haeufigster Fall: Der Baum in der Adresse ist unbekannt oder fuer diesen Benutzer unsichtbar - webtrees setzt
+            // "tree" dann auf null und der Validator meldet 400. Beides als not-found: ein Gast erfaehrt so nicht, ob es
+            // einen privaten Baum gibt.
+            if ($request->getAttribute('tree') === null && $this->routeNamesTree($request)) {
+                return $this->error(404, 'not-found');
+            }
+
+            return $this->error($e->getCode(), self::HTTP_ERROR_CODES[$e->getCode()] ?? 'http-error');
+        }
     }
 
     /**
@@ -379,7 +469,7 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
      */
     private function matchLanguage(string $wanted): string|null
     {
-        $tags    = array_map(static fn ($locale): string => $locale->languageTag(), I18N::activeLocales());
+        $tags    = Compat::activeLanguageTags();
         $wanted  = strtolower($wanted);
         $primary = explode('-', $wanted)[0];
 
@@ -496,5 +586,36 @@ class Api4WebtreesModule extends AbstractModule implements ModuleCustomInterface
     private function lastChangeId(Tree $tree): int
     {
         return (int) DB::table('change')->where('gedcom_id', '=', $tree->id())->max('change_id');
+    }
+
+    /**
+     * Ab Stufe 51: wann der Stammbaum zuletzt geaendert wurde - wie "zuletzt aktualisiert" in der Statistik von webtrees
+     * (Statistics::gedcomUpdated()): die letzte angenommene Aenderung, sonst das Datum im Kopf der GEDCOM-Datei. webtrees
+     * zeigt es jedem, der den Stammbaum sieht. ISO 8601, aus dem Kopf der Datei nur der Tag; null, wenn es keins von beiden gibt.
+     */
+    private function treeUpdated(Tree $tree): string|null
+    {
+        $time = DB::table('change')
+            ->where('gedcom_id', '=', $tree->id())
+            ->where('status', '=', 'accepted')
+            ->orderBy('change_id', 'DESC')
+            ->value('change_time');
+
+        if (is_string($time)) {
+            return Registry::timestampFactory()->fromString($time)->format('c');
+        }
+
+        $head = Registry::headerFactory()->make('HEAD', $tree);
+        $fact = $head instanceof \Fisharebest\Webtrees\Header ? $head->facts(['DATE'])->first() : null;
+
+        if ($fact instanceof \Fisharebest\Webtrees\Fact) {
+            try {
+                return Registry::timestampFactory()->fromString($fact->value(), 'j M Y')->format('Y-m-d');
+            } catch (\InvalidArgumentException) {
+                // Datum im Kopf unlesbar
+            }
+        }
+
+        return null;
     }
 }
