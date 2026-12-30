@@ -27,6 +27,8 @@ jobs:
             **/.git*
             **/.git*/**
             **/.github/**
+            **/tests/**
+            **/docs/**
 
       # FTP-Deploy-Action can leave a partial upload on the server without
       # failing the job (or fail after only some files transferred, e.g. a
@@ -36,7 +38,7 @@ jobs:
       - name: Verify deploy completeness
         run: |
           sudo apt-get update -y && sudo apt-get install -y lftp
-          find . -type f -not -path './.git/*' -not -name '.git*' -not -path './.github/*' | sed 's|^\./||' | sort > local.txt
+          find . -type f -not -path './.git/*' -not -name '.git*' -not -path './.github/*' -not -path './tests/*' -not -path './docs/*' | sed 's|^\./||' | sort > local.txt
           lftp -u "${{ secrets.FTP_USERNAME }},${{ secrets.FTP_PASSWORD }}" "${{ secrets.FTP_HOST }}" -e "find modules_v4/api4webtrees; bye" \
             | grep -v '/$' | grep -v '^$' | sed 's|^modules_v4/api4webtrees/||' | sort > remote.txt
           echo "Local files: $(grep -cv '^local.txt$' local.txt)  Remote files: $(wc -l < remote.txt)"
