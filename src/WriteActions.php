@@ -17,12 +17,17 @@ use Fisharebest\Webtrees\Individual;
 use Fisharebest\Webtrees\Media;
 use Fisharebest\Webtrees\Registry;
 use Fisharebest\Webtrees\Tree;
+use Fisharebest\Webtrees\Services\LinkedRecordService;
 use Fisharebest\Webtrees\Services\MediaFileService;
 use Fisharebest\Webtrees\Services\PendingChangesService;
 use Fisharebest\Webtrees\Validator;
+use Intervention\Image\Drivers\Gd\Driver as GdDriver;
+use Intervention\Image\Drivers\Imagick\Driver as ImagickDriver;
+use Intervention\Image\ImageManager;
 use League\Flysystem\FilesystemException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use Throwable;
 
 use function array_column;
 use function array_key_exists;
@@ -41,6 +46,8 @@ use function array_filter;
 use function array_merge;
 use function class_exists;
 use function explode;
+use function extension_loaded;
+use function is_int;
 use function implode;
 use function in_array;
 use function is_array;
@@ -58,6 +65,10 @@ use function strtolower;
 use function strtoupper;
 use function substr;
 use function trim;
+use function substr_replace;
+use function ord;
+use function unpack;
+use function pack;
 
 /**
  * Schreibende JSON-Endpunkte (POST). Jeder POST laeuft durch die CSRF-Pruefung von webtrees (Header X-CSRF-TOKEN
@@ -1786,6 +1797,237 @@ trait WriteActions
         $record->updateRecord(implode("\n", $lines), true);
 
         return $this->written($record);
+    }
+
+    /**
+     * Bild eines Medienobjekts im Uhrzeigersinn drehen: ?xref=M45   Rumpf: { quarterTurns: 1 | 2 | 3 }
+     * GEDCOM kennt keine Drehung: das gedrehte Bild kommt unter einem neuen Dateinamen dazu, und die Zeile FILE des
+     * Medienobjekts zeigt darauf. Diese Aenderung und die mitgedrehten Ausschnitte (2 CROP) aller Verweise laufen ueber die
+     * ausstehenden Aenderungen - wird abgelehnt, bleibt das alte Bild samt Rahmen; die alte Datei raeumt die Verwaltung
+     * (nicht verwendete Mediendateien) weg. Ist ein Verweis mit Ausschnitt fuer den Benutzer nicht aenderbar, wird nichts
+     * gedreht (crop-locked). JPEG behaelt seine EXIF-Daten, mit aufrechter Ausrichtung.
+     */
+    public function postMediaRotateAction(ServerRequestInterface $request): ResponseInterface
+    {
+        $tree   = Validator::attributes($request)->tree();
+        $media  = Registry::mediaFactory()->make($this->xref($request), $tree);
+        $denied = $this->denyEdit($media);
+
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        if (!Auth::canUploadMedia($tree, Auth::user())) {
+            return $this->error(403, 'upload-not-allowed');
+        }
+
+        $turns = $this->body($request)['quarterTurns'] ?? null;
+
+        if (!is_int($turns) || $turns < 1 || $turns > 3) {
+            return $this->error(400, 'invalid-turns');
+        }
+
+        $media_file = $media->firstImageFile();
+
+        if ($media_file === null || $media_file->isExternal()) {
+            return $this->error(400, 'not-an-image');
+        }
+
+        // Alle Verweise mit Ausschnitt - erst pruefen, dann schreiben: ein halb gedrehtes Bild waere schlimmer als keins.
+        $linked  = Registry::container()->get(LinkedRecordService::class);
+        $records = $linked->linkedIndividuals($media)->merge($linked->linkedFamilies($media));
+        $cropped = [];
+
+        foreach ($records as $record) {
+            foreach ($this->mediaLinks($record, $media->xref()) as $link) {
+                if (str_contains($link->gedcom(), "\n2 CROP")) {
+                    if (!$record->canEdit() || !$link->canEdit()) {
+                        return $this->error(403, 'crop-locked');
+                    }
+
+                    $cropped[] = [$record, $link];
+                }
+            }
+        }
+
+        $file_fact = $media->facts(['FILE'])->first(static fn (Fact $fact): bool => $fact->id() === $media_file->factId());
+
+        if (!$file_fact instanceof Fact || !$file_fact->canEdit()) {
+            return $this->error(403, 'not-editable');
+        }
+
+        $filesystem = $tree->mediaFilesystem();
+        $path       = $media_file->filename();
+
+        try {
+            $manager  = extension_loaded('imagick') ? new ImageManager(new ImagickDriver()) : new ImageManager(new GdDriver());
+            $original = $filesystem->read($path);
+            // Intervention dreht gegen den Uhrzeigersinn; die Ausrichtung der Kamera (EXIF) wendet es beim Lesen an.
+            $image   = $manager->read($original);
+            $width   = $image->width();
+            $height  = $image->height();
+            $turned  = $image->rotate(-90 * $turns)->encodeByMediaType($media_file->mimeType(), quality: 90)->toString();
+            $new     = self::turnedFilename($path, static fn (string $name): bool => $filesystem->fileExists($name));
+            $filesystem->write($new, self::withExif($turned, $original));
+        } catch (Throwable) {
+            return $this->error(400, 'not-an-image');
+        }
+
+        $file_lines = explode("\n", $file_fact->gedcom());
+        $file_lines[0] = '1 FILE ' . $new;
+        $media->updateFact($file_fact->id(), implode("\n", $file_lines), true);
+
+        foreach ($cropped as [$record, $link]) {
+            $crop  = self::cropJson($link->gedcom()) ?? [];
+            $lines = '';
+
+            foreach (self::turnedCrop($crop, $width, $height, $turns) as $tag => $value) {
+                $lines .= "\n3 " . $tag . ' ' . $value;
+            }
+
+            $gedcom = GedcomText::replaceSubrecords("\n" . $link->gedcom(), 2, 'CROP', "\n2 CROP" . $lines);
+            $record->updateFact($link->id(), substr($gedcom, 1), true);
+        }
+
+        return $this->written($media, ['turnedCrops' => count($cropped), 'file' => $new]);
+    }
+
+    /**
+     * Freier Dateiname fuer ein gedrehtes Bild: foto.jpg -> foto-turned.jpg, belegt -> foto-turned-2.jpg ...
+     * Ein schon gedrehtes Bild bekommt keinen zweiten Zusatz (foto-turned.jpg -> foto-turned-2.jpg).
+     *
+     * @param callable(string):bool $exists
+     */
+    public static function turnedFilename(string $path, callable $exists): string
+    {
+        preg_match('/^(.*?)(?:-turned(?:-\d+)?)?(\.[^.\/]*)?$/s', $path, $parts);
+        $stem      = $parts[1];
+        $extension = $parts[2] ?? '';
+
+        for ($n = 1; ; $n++) {
+            $name = $stem . '-turned' . ($n === 1 ? '' : '-' . $n) . $extension;
+
+            if (!$exists($name)) {
+                return $name;
+            }
+        }
+    }
+
+    /**
+     * Die EXIF-Daten (APP1) des urspruenglichen JPEG in das gedrehte uebernehmen - mit Ausrichtung 1 (aufrecht), sonst
+     * drehten Betrachter das schon gedrehte Bild noch einmal; das Vorschaubild darin (IFD1) zeigt noch die alte Lage
+     * und faellt weg. Andere Formate und Bilder ohne EXIF bleiben, wie sie sind.
+     */
+    public static function withExif(string $turned, string $original): string
+    {
+        $exif = self::jpegExif($original);
+
+        if ($exif === null || !str_starts_with($turned, "\xFF\xD8")) {
+            return $turned;
+        }
+
+        $tiff  = substr($exif, 10);
+        $big   = str_starts_with($tiff, 'MM');
+        $short = static fn (int $at): int => unpack($big ? 'n' : 'v', substr($tiff, $at, 2))[1];
+        $long  = static fn (int $at): int => unpack($big ? 'N' : 'V', substr($tiff, $at, 4))[1];
+        $ifd   = $long(4);
+        $count = $short($ifd);
+
+        for ($i = 0; $i < $count; $i++) {
+            $entry = $ifd + 2 + 12 * $i;
+
+            if ($short($entry) === 0x0112) {
+                $tiff = substr_replace($tiff, pack($big ? 'n' : 'v', 1), $entry + 8, 2);
+            }
+        }
+
+        $next = $ifd + 2 + 12 * $count;
+
+        if (strlen($tiff) >= $next + 4) {
+            $tiff = substr_replace($tiff, "\0\0\0\0", $next, 4);
+        }
+
+        $segment = "\xFF\xE1" . pack('n', strlen($tiff) + 8) . "Exif\0\0" . $tiff;
+
+        // Ein EXIF, das der Treiber schon mitgeschrieben hat, wird ersetzt.
+        $rest = self::jpegWithoutExif(substr($turned, 2));
+
+        return "\xFF\xD8" . $segment . $rest;
+    }
+
+    /**
+     * Das EXIF-Segment (APP1 "Exif") eines JPEG samt Kopf, oder null.
+     */
+    private static function jpegExif(string $jpeg): ?string
+    {
+        if (!str_starts_with($jpeg, "\xFF\xD8")) {
+            return null;
+        }
+
+        for ($at = 2; $at + 4 <= strlen($jpeg) && $jpeg[$at] === "\xFF"; $at += 2 + $length) {
+            $marker = ord($jpeg[$at + 1]);
+            $length = unpack('n', substr($jpeg, $at + 2, 2))[1];
+
+            if ($marker === 0xE1 && substr($jpeg, $at + 4, 6) === "Exif\0\0" && $length >= 16) {
+                $tiff = substr($jpeg, $at + 10, $length - 8);
+
+                return in_array(substr($tiff, 0, 2), ['II', 'MM'], true) ? substr($jpeg, $at, $length + 2) : null;
+            }
+
+            if ($marker === 0xDA) {
+                break;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Die Segmente eines JPEG nach SOI ohne EXIF-Segmente.
+     */
+    private static function jpegWithoutExif(string $segments): string
+    {
+        $kept = '';
+
+        for ($at = 0; $at + 4 <= strlen($segments) && $segments[$at] === "\xFF"; $at += 2 + $length) {
+            $marker = ord($segments[$at + 1]);
+
+            if ($marker === 0xDA) {
+                break;
+            }
+
+            $length = unpack('n', substr($segments, $at + 2, 2))[1];
+
+            if ($marker !== 0xE1 || substr($segments, $at + 4, 6) !== "Exif\0\0") {
+                $kept .= substr($segments, $at, $length + 2);
+            }
+        }
+
+        return $kept . substr($segments, $at);
+    }
+
+    /**
+     * Ein Ausschnitt (Pixel) nach Drehen eines Bildes von $width x $height um $turns Vierteldrehungen im Uhrzeigersinn.
+     * Fehlende Angaben wie GEDCOM 7: 0 bzw. bis zum Bildrand.
+     *
+     * @param array<string,int|null> $crop
+     *
+     * @return array{TOP:int,LEFT:int,HEIGHT:int,WIDTH:int}
+     */
+    public static function turnedCrop(array $crop, int $width, int $height, int $turns): array
+    {
+        $left = $crop['left'] ?? 0;
+        $top  = $crop['top'] ?? 0;
+        $w    = $crop['width'] ?? $width - $left;
+        $h    = $crop['height'] ?? $height - $top;
+
+        for ($i = 0; $i < $turns % 4; $i++) {
+            // Eine Vierteldrehung: die linke Kante wird die obere, die Hoehe die Breite.
+            [$left, $top, $w, $h] = [$height - $top - $h, $left, $h, $w];
+            [$width, $height]     = [$height, $width];
+        }
+
+        return ['TOP' => $top, 'LEFT' => $left, 'HEIGHT' => $h, 'WIDTH' => $w];
     }
 
     /**

@@ -76,6 +76,7 @@ JSON API for webtrees 2.2, used by wtAnd, wtWin/wtTux and nas4webtrees. Machine-
 | `POST UnlinkMedia/{tree}` | 8 | editor | Unlink a media object; object and file stay. |
 | `POST PrimaryMedia/{tree}` | 8 | editor | Make a linked image the main photo. |
 | `GET Portrait/{tree}` | 39 | visitor | The main photo of an individual as a square thumbnail of their crop (`2 CROP` at their link to it) – the image itself, not JSON. |
+| `POST MediaRotate/{tree}` | n | editor | Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurns` 1–3). |
 | `POST MediaCrop/{tree}` | 38 | editor | Set the crop of a media link (GEDCOM 7 `2 CROP`, pixels): the part of the image that shows this record – each linked individual can have their own part of the same image, the file stays unchanged. |
 | `GET Tasks/{tree}` | 30 | member | All research tasks of the tree – webtrees' own `_TODO` facts at individuals and families (text, date, user, note), as the module “Research tasks” writes and shows them – at records the user may see, by date. |
 | `POST Task/{tree}` | 30 | editor | Add or change a research task at an individual or family: `1 _TODO text` with `2 DATE` (today when missing), `2 _WT_USER` (the signed-in user when missing) and `2 NOTE`. |
@@ -904,6 +905,18 @@ The main photo of an individual as a square thumbnail of their crop (`2 CROP` at
 | `crop` | optional | Changes with the crop, so caches never show an old part |
 | `size` | optional | Edge length in pixels: `200`, `400` or `800` (level 66) |
 
+### `POST MediaRotate/{tree}`
+
+Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurns` 1–3). GEDCOM has no rotation, so the turned image is saved under a new file name (`file`) and the media object's `FILE` line points to it; the crop (`2 CROP`) of every link to it turns along, so each marked frame stays on the same face – `turnedCrops` counts them. Both go through pending changes like any edit (`pending`): rejected, the old image and its frames stay; accepted, the old file is left for the administrator's “unused media files” page. The image is encoded again (JPEG loses a little quality); a JPEG keeps its EXIF data, with the orientation set upright. Needs the right to upload media. Errors `invalid-turns`, `not-an-image`, `upload-not-allowed`, `crop-locked` (a link with a crop the user may not change – nothing is turned).
+
+| parameter | | |
+|---|---|---|
+| `xref` | required | Media object identifier, e.g. `M45` |
+
+Body: `{quarterTurns: 1 | 2 | 3}`
+
+Answer fields: `file`, `ok`, `pending`, `turnedCrops`, `xref` – full schema in openapi.json.
+
 ### `POST MediaCrop/{tree}`
 
 Set the crop of a media link (GEDCOM 7 `2 CROP`, pixels): the part of the image that shows this record – each linked individual can have their own part of the same image, the file stays unchanged. Links the media object first if it is not linked yet; `crop: null` removes the crop. Errors `media-not-found`, `invalid-crop` (`top`/`left` integers ≥ 0, `height`/`width` integers ≥ 1), `fact-locked`.
@@ -1052,6 +1065,7 @@ Body: `{xrefs: [I1, F1 …], privacy?: visitor|member|manager|none, media?, file
 | 400 | `invalid-relation` |
 | 400 | `invalid-role` |
 | 400 | `invalid-tag` |
+| 400 | `invalid-turns` |
 | 400 | `invalid-type` |
 | 400 | `invalid-value` |
 | 400 | `last-name` |
@@ -1066,6 +1080,7 @@ Body: `{xrefs: [I1, F1 …], privacy?: visitor|member|manager|none, media?, file
 | 400 | `name-required` |
 | 400 | `not-a-baptism` |
 | 400 | `not-a-task` |
+| 400 | `not-an-image` |
 | 400 | `not-individual-or-family` |
 | 400 | `pair-invalid` |
 | 400 | `real-name-too-long` |
@@ -1079,6 +1094,7 @@ Body: `{xrefs: [I1, F1 …], privacy?: visitor|member|manager|none, media?, file
 | 400 | `xref-missing` |
 | 403 | `chart-disabled` |
 | 403 | `contact-none` |
+| 403 | `crop-locked` |
 | 403 | `device-expired` |
 | 403 | `device-invalid` |
 | 403 | `device-revoked` |

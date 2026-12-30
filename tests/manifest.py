@@ -435,6 +435,16 @@ ROUTEN = [
      "value gives 200. A small crop is enlarged to the size asked for.",
      [XREF, P("crop", "Changes with the crop, so caches never show an old part"),
       P("size", "Edge length in pixels: `200`, `400` or `800` (level 66)", "integer")], None),
+    ("post", "MediaRotate", True, "n", "editor",
+     "Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurns` 1–3). GEDCOM has no rotation, so the "
+     "turned image is saved under a new file name (`file`) and the media object's `FILE` line points to it; the crop "
+     "(`2 CROP`) of every link to it turns along, so each marked frame stays on the same face – `turnedCrops` counts them. "
+     "Both go through pending changes like any edit (`pending`): rejected, the old image and its frames stay; accepted, the "
+     "old file is left for the administrator's “unused media files” page. The image is encoded again (JPEG loses a little "
+     "quality); a JPEG keeps its EXIF data, with the orientation set upright. Needs the right to upload media. Errors "
+     "`invalid-turns`, `not-an-image`, `upload-not-allowed`, `crop-locked` (a link with a crop the user may not change – "
+     "nothing is turned).",
+     [P("xref", "Media object identifier, e.g. `M45`", pflicht=True)], "`{quarterTurns: 1 | 2 | 3}`"),
     ("post", "MediaCrop", True, 38, "editor",
      "Set the crop of a media link (GEDCOM 7 `2 CROP`, pixels): the part of the image that shows this record – each "
      "linked individual can have their own part of the same image, the file stays unchanged. Links the media object "
@@ -1063,6 +1073,7 @@ def sammeln(u):
 
     for benutzer in (None, "mitglied", "bearbeiter", "admin"):
         merken("get", "MediaObject", u.sitzung(benutzer).get("MediaObject", "testbaum", xref=m))
+    merken("post", "MediaRotate", admin.post("MediaRotate", "testbaum", {"quarterTurns": 2}, xref=m))
     merken("post", "MediaCrop", admin.post("MediaCrop", "testbaum", {"media": m, "crop": {"top": 0, "left": 0, "height": 1, "width": 1}}, xref="I1"))
     merken("post", "UnlinkMedia", admin.post("UnlinkMedia", "testbaum", {"media": m}, xref="I1"))
     eingang = u.sitzung("mitglied")
