@@ -2375,6 +2375,8 @@ trait ReadActions
                 ->map(fn (Fact $f): string => $f->target() instanceof Note ? $f->target()->getNote() : $this->plainLines($f->value()))
                 ->filter(static fn (string $t): bool => trim($t) !== '')->values()->all(),
             'noteFacts'   => $this->noteFacts($source),
+            // Ab Stufe 68: was die Quelle verzeichnet (1 DATA)
+            'data'         => $this->sourceData($source),
             'media'        => $this->mediaJson($source),
             'repositories' => $this->sourceRepositories($source),
             'individuals'  => $individuals->take(self::LINKED_RECORDS_LIMIT)->map(fn (Individual $i): array => $this->personShort($i) + ['facts' => $citing_facts($i)])->values()->all(),

@@ -110,7 +110,8 @@ ROUTEN = [
      [P("xref", "Repository identifier, e.g. `R1`", pflicht=True)], None),
     ("get", "Source", True, 18, "visitor",
      "One source with text, notes, media, repositories and who cites it: individuals and families with the facts "
-     "that carry the citation (at most 1000 each; `moreIndividuals`, `moreFamilies`).",
+     "that carry the citation (at most 1000 each; `moreIndividuals`, `moreFamilies`). From level 68 `data` tells what "
+     "the source records (`1 DATA`): kinds of events, period, place and the responsible agency.",
      [P("xref", "Source identifier, e.g. `S12`", pflicht=True)], None),
     ("get", "Repositories", True, 18, "visitor", "All repositories (archives) the viewer may see, with address and how many sources refer to them.", [], None),
     ("get", "MediaList", True, 2, "visitor", "All media objects, newest first, 60 per page, with up to three linked names. "
@@ -341,8 +342,18 @@ ROUTEN = [
      [XREF], "`{factId, linked?: [{xref, role: godparent|witness|other, rela?, note?}], free?: [{text, role: godparent|witness}], convertLevel1?}`"),
     ("post", "Source", True, 18, "editor",
      "Create a source (no `xref`, `title` required) or change one (`xref`). Only the parts named in the body are "
-     "replaced; media, further repositories and unknown lines are kept. Media are added with the route Media and `xref` of the source.",
-     [P("xref", "Source identifier when changing, e.g. `S12`")], "`{title?, author?, publication?, abbreviation?, text?, note?, repository?: \"R1\" | \"\", callNumber?}`"),
+     "replaced; media, further repositories and unknown lines are kept. Media are added with the route Media and `xref` of the source. "
+     "From level 68 `data` writes what the source records (`1 DATA`), the field `GET Source` returns: `events` replaces "
+     "the `2 EVEN` lines with their period and place, `agency` the `2 AGNC` line; a part that is not sent stays, an "
+     "empty list or an empty text removes it, and `1 DATA` goes when nothing is left under it. `types` are tags "
+     "(`[\"BAPM\", \"MARR\"]`) or the objects as read, `date` is GEDCOM text (`FROM 1700 TO 1750`) or the date object as "
+     "read. Kept: the notes under `DATA` (`2 NOTE`), unknown lines under `DATA` and under an `EVEN`, and the lines "
+     "under a place (`4 _GOV`, `4 _LOC` …) as long as the text of that place is in the new list – matched by the "
+     "place, first at the same position, so removing or moving an entry does not lose them; a changed place drops "
+     "them. A `DATA` section the user cannot see or change (`2 RESN`) is left alone. The edit form of webtrees "
+     "offers 44 kinds of events (`app/Elements/EventsRecorded.php`); other tags are stored and shown, but webtrees "
+     "drops them when the line is edited there. Errors: `invalid-value`, `invalid-date`.",
+     [P("xref", "Source identifier when changing, e.g. `S12`")], "`{title?, author?, publication?, abbreviation?, text?, note?, repository?: \"R1\" | \"\", callNumber?, data?: {events?: [{types: [\"BAPM\"], date?, place?}], agency?}}`"),
     ("post", "Repository", True, 18, "editor", "Create a repository (no `xref`) or change one (`xref`). From level 63 "
      "also `address` (may have several lines), `phone`, `email` and `www`, the fields `GET Repository` returns: sent = "
      "set, `\"\"` = remove the line, left out or `null` = untouched. `name` is required when creating; when changing "
@@ -400,9 +411,14 @@ ROUTEN = [
      "is uploaded: the existing media object is linked to the record – an individual, family or source –, which needs "
      "only the right to edit, not the right to upload. From level 66 the answer then has `alreadyLinked`: `true` when "
      "the record was linked to the media object before (nothing is changed, the answer is `ok` as before). "
-     "`MediaList` with `q` finds the media object.", [XREF],
-     "`multipart/form-data`: `file`, `title?`, `note?`, `type?`, `link?` – or JSON `{media: \"M5\"}`"),
-    ("post", "UnlinkMedia", True, 8, "editor", "Unlink a media object; object and file stay.", [XREF], "`{media}`"),
+     "`MediaList` with `q` finds the media object. From level 67 `factId` puts the media object on an event of the "
+     "record instead (`2 OBJE @M5@` under `1 BIRT`, `1 MARR` …) – with a file or with `media`; `link` is then "
+     "ignored. The other lines of the event stay, the answer names its new `factId`. Errors: `fact-not-found`, "
+     "`fact-locked`, `invalid-fact` for a line that is no event (`FAMS`, `CHIL`, `1 OBJE` …).", [XREF],
+     "`multipart/form-data`: `file`, `title?`, `note?`, `type?`, `link?`, `factId?` – or JSON `{media: \"M5\", factId?}`"),
+    ("post", "UnlinkMedia", True, 8, "editor", "Unlink a media object; object and file stay. From level 67 `factId` "
+     "removes the link at that event (`2 OBJE`) and leaves a link at the record itself; the answer names the new "
+     "`factId` of the event. `link-not-found` when the event has no such link.", [XREF], "`{media, factId?}`"),
     ("post", "PrimaryMedia", True, 8, "editor", "Make a linked image the main photo.", [XREF], "`{media}`"),
     ("get", "MediaObject", True, 40, "visitor",
      "One media object with its files and everyone linked to it – each visible individual with `factId` and `crop` of "
@@ -419,12 +435,12 @@ ROUTEN = [
      "value gives 200. A small crop is enlarged to the size asked for.",
      [XREF, P("crop", "Changes with the crop, so caches never show an old part"),
       P("size", "Edge length in pixels: `200`, `400` or `800` (level 66)", "integer")], None),
-    ("post", "MediaRotate", True, "n", "editor",
+    ("post", "MediaRotate", True, 69, "editor",
      "Turn the image of a media object clockwise by 90°, 180° or 270° (`quarterTurns` 1–3). GEDCOM has no rotation, so the "
      "turned image is saved under a new file name (`file`) and the media object's `FILE` line points to it; the crop "
      "(`2 CROP`) of every link to it turns along, so each marked frame stays on the same face – `turnedCrops` counts them. "
-     "Both go through pending changes like any edit (`pending`): rejected, the old image and its frames stay; accepted, the "
-     "old file is left for the administrator's “unused media files” page. The image is encoded again (JPEG loses a little "
+     "Both go through pending changes like any edit (`pending`): rejected, the old image and its frames stay and "
+     "the turned file is left over; accepted, the old file is. The administrator's “unused media files” page removes either. The image is encoded again (JPEG loses a little "
      "quality); a JPEG keeps its EXIF data, with the orientation set upright. Needs the right to upload media. Errors "
      "`invalid-turns`, `not-an-image`, `upload-not-allowed`, `crop-locked` (a link with a crop the user may not change – "
      "nothing is turned).",
@@ -679,6 +695,18 @@ FELDER = {
         ("noteFacts", 66, "The notes of the source one by one, each with `factId` (for `Fact` and `DeleteFact`), "
          "`text` as stored (line breaks as `\\n`), `xref` – the identifier of a shared note, `null` for a note written "
          "as text – and `canEdit`. `notes` stays the list of texts."),
+        ("data", 68, "What the source records (`1 DATA`), always present; without `DATA` the lists and `agency` are empty. "
+         "Several `1 DATA` sections are put together; one the viewer may not see is left out. `POST Source` writes "
+         "`events` and `agency`. Not in `Sources` and `Search`."),
+        ("data.events", 68, "One entry per `2 EVEN` line: `types`, `date` and `place`."),
+        ("data.events[].types", 68, "The kinds of events of the line (`2 EVEN BAPM, MARR`) as `{tag, label}`, the label "
+         "from webtrees in the language of the request; a tag webtrees does not know is its own label."),
+        ("data.events[].date", 68, "The period (`3 DATE FROM 1700 TO 1750`) as a date like everywhere, with `gedcom`; "
+         "`null` without one. As for every period, `year` is the middle of it and `jd` its first day."),
+        ("data.events[].place", 68, "The place (`3 PLAC`) as text, empty without one."),
+        ("data.agency", 68, "The responsible agency (`2 AGNC`), empty without one."),
+        ("data.notes", 68, "The notes under `DATA` (`2 NOTE`) as texts, the text of a shared note when the viewer may "
+         "see it. Read only; they are not in `notes` and `noteFacts`, and writing keeps them."),
     ],
     ("get", "MediaList"): [
         ("query", 66, "The search text, only when `q` was sent."),
@@ -692,6 +720,10 @@ FELDER = {
     ],
     ("post", "Media"): [
         ("alreadyLinked", 66, "Only with `media`: whether the record was linked to the media object before."),
+        ("factId", 67, "Only with `factId`: the new identifier of the event the media object is on now."),
+    ],
+    ("post", "UnlinkMedia"): [
+        ("factId", 67, "Only with `factId`: the new identifier of the event."),
     ],
     ("get", "Repository"): [
         ("noteFacts", 66, "The notes of the repository one by one, as in `Source`."),
@@ -742,6 +774,9 @@ FELDER = {
          "webtrees does."),
         ("*.facts[].age", 48, "`2 AGE` as stored, e.g. `72y 3m`, `STILLBORN`; `null` where there is none – `details` "
          "still shows it the way webtrees does."),
+        ("*.facts[].media", 67, "The media objects on the event itself (`2 OBJE @M1@` under `1 BIRT`, `1 MARR` …), "
+         "one entry per file, built like `sources[].media`; empty without one. Media objects the viewer may not see "
+         "are left out. `POST Media` and `UnlinkMedia` with `factId` add and remove them."),
         ("parentFamilies[].pedigree", 48, "The relationship of this individual to these parents (`2 PEDI` at its "
          "`1 FAMC`: `BIRTH`, `ADOPTED`, `FOSTER` …), `null` where there is none."),
         F_PEDIGREE, F_BIRTH_TAG, F_DEATH_TAG,
@@ -931,6 +966,12 @@ def sammeln(u):
     quelle = admin.post("Source", "testbaum", {"title": "Manifestquelle", "author": "Manifest", "repository": archiv.json["xref"], "callNumber": "M 1"})
     merken("post", "Source", quelle)
     merken("post", "Source", admin.post("Source", "testbaum", {"publication": "Manifeststadt, 1900"}, xref=quelle.json["xref"]))
+    # Stufe 68: was die Quelle verzeichnet (1 DATA)
+    merken("post", "Source", admin.post("Source", "testbaum", {"data": {"events": [
+        {"types": ["BAPM", "MARR"], "date": "FROM 1700 TO 1750", "place": "Manifeststadt"}, {"types": ["BURI"]}], "agency": "Pfarramt Manifeststadt"}},
+        xref=quelle.json["xref"]))
+    admin.post("Gedcom", "testbaum", {"gedcom": admin.get("Gedcom", "testbaum", xref=quelle.json["xref"]).json["gedcom"].replace(
+        "\n2 AGNC", "\n2 NOTE Manifest: Lücken 1712–1714\n2 AGNC")}, xref=quelle.json["xref"])
     # Stufe 66: gemeinsame Notiz, Notizen an Quelle und Archiv mit Fakt-Kennung, Datensatz roh, vorhandenes Bild
     notiz = admin.post("Note", "testbaum", {"text": "Manifestnotiz\nzweite Zeile"})
     merken("post", "Note", notiz)
@@ -946,6 +987,17 @@ def sammeln(u):
     for _ in range(2):
         merken("post", "Media", admin.post("Media", "testbaum", {"media": m}, xref=kind))
     merken("get", "MediaList", admin.get("MediaList", "testbaum", q="manifestbild"))
+    # Stufe 67: Medium am Ereignis - an der Geburt des Kindes und an der Heirat von F1; loesen, wieder anhaengen
+    for aktion, xref, tag in (("Individual", kind, "BIRT"), ("Family", "F1", "MARR")):
+        fid = next(f["id"] for f in admin.get(aktion, "testbaum", xref=xref).json["facts"] if f["tag"] == tag)
+        for _ in range(2):
+            am = admin.post("Media", "testbaum", {"media": m, "factId": fid}, xref=xref)
+            merken("post", "Media", am)
+            fid = am.json["factId"]
+        los = admin.post("UnlinkMedia", "testbaum", {"media": m, "factId": fid}, xref=xref)
+        merken("post", "UnlinkMedia", los)
+        admin.post("Media", "testbaum", {"media": m, "factId": los.json["factId"]}, xref=xref)
+        merken("get", aktion, admin.get(aktion, "testbaum", xref=xref))
     # Zusammenfuehren zweier Quellen: Vorschau und Zusammenfuehren (das Protokoll liest spaeter jede Rolle)
     q1 = admin.post("Source", "testbaum", {"title": "Manifestdoppel", "author": "Manifest"}).json["xref"]
     q2 = admin.post("Source", "testbaum", {"title": "Manifestdoppel", "publication": "1901", "repository": archiv.json["xref"]}).json["xref"]

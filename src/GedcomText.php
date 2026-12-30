@@ -6,7 +6,12 @@ namespace Api4Webtrees;
 
 use Fisharebest\Webtrees\Date;
 
+use function array_filter;
 use function array_map;
+use function array_splice;
+use function array_values;
+use function count;
+use function implode;
 use function array_slice;
 use function explode;
 use function in_array;
@@ -23,7 +28,9 @@ use function substr;
 use function substr_count;
 use function trim;
 
+use const PREG_OFFSET_CAPTURE;
 use const PREG_SET_ORDER;
+use const PREG_SPLIT_NO_EMPTY;
 use const PREG_SPLIT_DELIM_CAPTURE;
 
 /**
@@ -216,6 +223,135 @@ final class GedcomText
     public static function isDatePhrase(string $date): bool
     {
         return preg_match('/^\([^()]*\S[^()]*\)$/', trim($date)) === 1;
+    }
+
+    /**
+     * Die Ereignisarten einer Zeile "2 EVEN BAPM, MARR" (SOUR:DATA:EVEN) einzeln und gross, wie webtrees sie liest:
+     * Komma oder Leerzeichen trennen.
+     *
+     * @return list<string>
+     */
+    public static function eventTypes(string $value): array
+    {
+        $tags = preg_split('/[,\s]+/', strtoupper(trim($value)), -1, PREG_SPLIT_NO_EMPTY);
+
+        return $tags === false ? [] : $tags;
+    }
+
+    /**
+     * Den Abschnitt "1 DATA" einer Quelle neu schreiben. $rest: die Ebene-1-Zeilen des Datensatzes ("\n1 ..."),
+     * $events: null (bleibt) oder die neue Liste, $agency: null (bleibt) oder der neue Wert ('' = weg),
+     * $skip: DATA-Bloecke, die nicht angefasst werden (fuer den Benutzer unsichtbar oder gesperrt).
+     * Es bleiben: 2 NOTE und alles Unbekannte unter DATA; die Zeilen unter einem PLAC (_GOV, _LOC ...), dessen Text in
+     * der neuen Liste wieder vorkommt (zuerst an derselben Position, sonst am ersten noch freien alten Block mit
+     * diesem Ort); unbekannte Zeilen unter EVEN wandern mit ihrem Block. Bleibt unter DATA nichts, faellt die Zeile weg.
+     *
+     * @param list<array{types:string,date:string,place:string}>|null $events
+     * @param list<string>                                             $skip
+     */
+    public static function replaceSourceData(string $rest, array|null $events, string|null $agency, array $skip = []): string
+    {
+        preg_match_all('/\n1 DATA(?: [^\n]*)?(?=\n|$)((?:\n[2-9] [^\n]*)*)/', $rest, $found, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+        $target = null;
+
+        foreach ($found as $f) {
+            if (!in_array(substr($f[0][0], 1), $skip, true)) {
+                $target = $f;
+                break;
+            }
+        }
+
+        $head = $target === null ? "\n1 DATA" : substr($target[0][0], 0, strlen($target[0][0]) - strlen($target[1][0]));
+        preg_match_all('/\n2 [^\n]*(?:\n[3-9] [^\n]*)*/', $target === null ? '' : $target[1][0], $m);
+        $blocks = $m[0];
+        $is     = static fn (string $block, string $tag): bool => preg_match('/^\n2 ' . $tag . '(?= |\n|$)/', $block) === 1;
+
+        if ($events !== null) {
+            // Die alten EVEN-Bloecke: Ortstext, Zeilen unter dem Ort, uebrige unbekannte Zeilen
+            $old = [];
+            $at  = null;
+
+            foreach ($blocks as $i => $block) {
+                if ($is($block, 'EVEN')) {
+                    $at ??= $i;
+                    $body = substr($block, strlen(explode("\n", substr($block, 1), 2)[0]) + 1);
+                    $plac = self::subrecords($body, 3, 'PLAC')[0] ?? ['', ''];
+                    $old[] = [
+                        'place' => trim($plac[0]),
+                        'under' => $plac[1],
+                        'other' => self::replaceSubrecords(self::replaceSubrecords($body, 3, 'DATE', ''), 3, 'PLAC', ''),
+                    ];
+                }
+            }
+
+            $blocks = array_values(array_filter($blocks, static fn (string $block): bool => !$is($block, 'EVEN')));
+            $at     = $at === null ? 0 : count(array_filter(array_slice($m[0], 0, $at), static fn (string $block): bool => !$is($block, 'EVEN')));
+
+            // Zuordnung neuer Block -> alter Block: gleicher Ort an gleicher Position, dann gleicher Ort irgendwo,
+            // zuletzt (nur fuer die unbekannten Zeilen) die gleiche Position, wenn der alte Block noch frei ist
+            $match = [];
+            $used  = [];
+
+            foreach ($events as $i => $event) {
+                if (isset($old[$i]) && $old[$i]['place'] === $event['place']) {
+                    $match[$i] = $i;
+                    $used[$i]  = true;
+                }
+            }
+
+            foreach ($events as $i => $event) {
+                if (!isset($match[$i])) {
+                    foreach ($old as $j => $o) {
+                        if (!isset($used[$j]) && $o['place'] === $event['place']) {
+                            $match[$i] = $j;
+                            $used[$j]  = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            $new = [];
+
+            foreach ($events as $i => $event) {
+                $same  = isset($match[$i]) ? $old[$match[$i]] : null;
+                $other = $same['other'] ?? (isset($old[$i]) && !isset($used[$i]) ? $old[$i]['other'] : '');
+                $new[] = "\n2 EVEN" . ($event['types'] === '' ? '' : ' ' . $event['types'])
+                    . ($event['date'] === '' ? '' : "\n3 DATE " . $event['date'])
+                    . ($event['place'] === '' ? '' : "\n3 PLAC " . $event['place'] . ($same['under'] ?? ''))
+                    . $other;
+            }
+
+            array_splice($blocks, $at, 0, $new);
+        }
+
+        if ($agency !== null) {
+            $at = null;
+
+            foreach ($blocks as $i => $block) {
+                if ($is($block, 'AGNC')) {
+                    $at ??= $i;
+                } elseif ($at === null && $is($block, 'EVEN')) {
+                    $after = $i + 1;
+                }
+            }
+
+            $at   ??= $after ?? 0;
+            $before = count(array_filter(array_slice($blocks, 0, $at), static fn (string $block): bool => $is($block, 'AGNC')));
+            $blocks = array_values(array_filter($blocks, static fn (string $block): bool => !$is($block, 'AGNC')));
+
+            if ($agency !== '') {
+                array_splice($blocks, $at - $before, 0, ["\n2 AGNC " . $agency]);
+            }
+        }
+
+        $data = $blocks === [] ? '' : $head . implode('', $blocks);
+
+        if ($target === null) {
+            return $rest . $data;
+        }
+
+        return substr($rest, 0, $target[0][1]) . $data . substr($rest, $target[0][1] + strlen($target[0][0]));
     }
 
     /**

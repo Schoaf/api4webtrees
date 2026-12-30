@@ -153,7 +153,7 @@ def main(groessen):
     import platform, subprocess
     php = subprocess.run([umgebung.PHP, "-r", "echo PHP_VERSION;"], capture_output=True, text=True).stdout
     kopf = ["## Performance", "",
-            f"Measured {datetime.date.today()} with `tests/leistung.py` (generated trees, webtrees {os.environ.get('WEBTREES', '2.2.6')}, "
+            f"Measured {datetime.date.today()} with `tests/leistung.py` (generated trees, webtrees {os.environ.get('WEBTREES', '2.2.8')}, "
             f"SQLite, PHP {php} built-in server, {platform.processor() or platform.machine()} PC). Median of three calls in seconds; "
             "Visitor = not signed in (privacy checks per individual); size = answer for the admin.", ""]
     with open(os.path.join(umgebung.MODUL, "docs", "leistung.md"), "w") as f:

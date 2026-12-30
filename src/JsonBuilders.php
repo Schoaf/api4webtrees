@@ -464,6 +464,9 @@ trait JsonBuilders
                 // details stehen sie weiter so, wie webtrees sie zeigt.
                 'cause'          => $fact->attribute('CAUS') === '' ? null : $fact->attribute('CAUS'),
                 'age'            => $fact->attribute('AGE') === '' ? null : $fact->attribute('AGE'),
+                // Ab Stufe 67: die Medien direkt am Ereignis (2 OBJE @M1@) - Urkunden-Scans an Geburt, Taufe, Heirat ...
+                // Aufbau wie die Medien an einer Fundstelle; was der Betrachter nicht sehen darf, fehlt.
+                'media'          => $this->factMediaJson($fact, $tree),
             ];
         }
 
@@ -726,9 +729,18 @@ trait JsonBuilders
     /**
      * RELA normalisiert, ohne Ruecksicht auf Gross-/Kleinschreibung: godparent, witness oder other.
      */
+    /**
+     * RELA als Schluessel von webtrees: klein, Leerzeichen und Bindestriche als Unterstrich. Andere Programme schreiben
+     * "Registry officer" oder "Civil-registrar", webtrees kennt registry_officer und civil_registrar.
+     */
+    private static function relaKey(string $rela): string
+    {
+        return (string) preg_replace('/[\s-]+/u', '_', mb_strtolower(trim($rela)));
+    }
+
     private function associateRole(string $rela): string
     {
-        $rela = mb_strtolower(trim($rela));
+        $rela = self::relaKey($rela);
 
         if (in_array($rela, ['godparent', 'godfather', 'godmother', 'pate', 'patin', 'taufpate', 'taufpatin', 'gevatter', 'gevatterin'], true)) {
             return 'godparent';
@@ -751,7 +763,7 @@ trait JsonBuilders
         $element = Registry::elementFactory()->make('INDI:*:_ASSO:RELA');
         $element = $element instanceof RelationIsDescriptor ? $element : new RelationIsDescriptor('');
         $values  = $element->values(Compat::sexArgument($sex)) + $element->values(Compat::sexArgument('U'));
-        $key     = mb_strtolower(trim($rela));
+        $key     = self::relaKey($rela);
 
         return $values[$key] ?? ($role === 'other' ? $rela : $values[$role] ?? $rela);
     }
@@ -827,6 +839,30 @@ trait JsonBuilders
         usort($keys, static fn (int $a, int $b): int => $order[$a] <=> $order[$b] ?: $a <=> $b);
 
         return array_map(static fn (int $key): array => $data[$key], $keys);
+    }
+
+    /**
+     * Ab Stufe 67: die Medien direkt an einem Ereignis (2 OBJE @M1@, GEDCOM 5.5.1 MULTIMEDIA_LINK im EVENT_DETAIL),
+     * je Datei ein Eintrag wie bei den Medien einer Fundstelle. Medien an den Fundstellen des Ereignisses (3 OBJE)
+     * stehen weiter dort.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function factMediaJson(Fact $fact, Tree $tree): array
+    {
+        $data = [];
+
+        foreach (GedcomText::subrecords("\n" . $fact->gedcom(), 2, 'OBJE') as [$obje]) {
+            if (preg_match('/^@([^@]+)@$/', trim($obje), $match) === 1) {
+                $medium = Registry::mediaFactory()->make($match[1], $tree);
+
+                if ($medium instanceof Media && $medium->canShow()) {
+                    $data = [...$data, ...$this->mediaFilesJson($medium)];
+                }
+            }
+        }
+
+        return $data;
     }
 
     /**
@@ -1260,6 +1296,76 @@ trait JsonBuilders
     }
 
     /**
+     * Ab Stufe 68: der Abschnitt "Daten" einer Quelle (1 DATA) - was sie verzeichnet: je "2 EVEN" die Ereignisarten mit
+     * Zeitraum (3 DATE) und Ort (3 PLAC), dazu die Behoerde (2 AGNC) und die Notizen (2 NOTE, nur zum Lesen).
+     * Mehrere "1 DATA" (laut GEDCOM unzulaessig, kommt vor) werden zusammengefasst; ohne DATA ist alles leer.
+     *
+     * @return array{events:list<array<string,mixed>>,agency:string,notes:list<string>}
+     */
+    private function sourceData(Source $source): array
+    {
+        $tree   = $source->tree();
+        $events = [];
+        $agency = '';
+        $notes  = [];
+
+        foreach ($source->facts(['DATA']) as $fact) {
+            if (!$fact->canShow()) {
+                continue;
+            }
+
+            $gedcom = $fact->gedcom();
+
+            foreach (GedcomText::subrecords($gedcom, 2, 'EVEN') as [$value, $sub]) {
+                $types = [];
+
+                foreach (GedcomText::eventTypes($value) as $tag) {
+                    $label = $tag;
+
+                    foreach (['INDI', 'FAM'] as $record_type) {
+                        $element = Registry::elementFactory()->make($record_type . ':' . $tag);
+
+                        if (!$element instanceof UnknownElement) {
+                            $label = $this->plain($element->label());
+                            break;
+                        }
+                    }
+
+                    $types[] = ['tag' => $tag, 'label' => $label];
+                }
+
+                $date = trim(GedcomText::subrecords($sub, 3, 'DATE')[0][0] ?? '');
+
+                $events[] = [
+                    'types' => $types,
+                    'date'  => $date === '' ? null : $this->dateJson(new Date($date), $date),
+                    'place' => trim(GedcomText::subrecords($sub, 3, 'PLAC')[0][0] ?? ''),
+                ];
+            }
+
+            if ($agency === '') {
+                $agnc   = GedcomText::subrecords($gedcom, 2, 'AGNC')[0] ?? null;
+                $agency = $agnc === null ? '' : trim(GedcomText::withContinuations($agnc[0], $agnc[1], 2));
+            }
+
+            foreach (GedcomText::subrecords($gedcom, 2, 'NOTE') as [$value, $sub]) {
+                if (preg_match('/^@([^@]+)@$/', trim($value), $match) === 1) {
+                    $note = Registry::noteFactory()->make($match[1], $tree);
+                    $text = $note instanceof Note && $note->canShow() ? $note->getNote() : '';
+                } else {
+                    $text = GedcomText::withContinuations($value, $sub, 2);
+                }
+
+                if (trim($text) !== '') {
+                    $notes[] = $text;
+                }
+            }
+        }
+
+        return ['events' => $events, 'agency' => $agency, 'notes' => $notes];
+    }
+
+    /**
      * Archive einer Quelle (1 REPO @R1@ mit 2 CALN), nur sichtbare.
      *
      * @return array<int,array{xref:string,name:string,callNumber:string}>
@@ -1489,8 +1595,12 @@ trait JsonBuilders
         // Fortsetzungszeilen an ihren Wert haengen
         $lines = [];
         foreach (array_slice(explode("\n", $fact->gedcom()), 1) as $line) {
-            if (preg_match('/^(\d) (CONT|CONC)(?: (.*))?$/', $line, $c) === 1 && $lines !== []) {
-                $lines[array_key_last($lines)][2] .= ($c[2] === 'CONT' ? "\n" : '') . ($c[3] ?? '');
+            if (preg_match('/^(\d) (CONT|CONC)(?: (.*))?$/', $line, $c) === 1) {
+                // Eine Fortsetzung direkt unter dem Fakt ("1 NOTE Text" + "2 CONT ...") gehoert zu dessen Wert, der schon
+                // vollstaendig in value steht - keine eigene Angabe
+                if ($lines !== []) {
+                    $lines[array_key_last($lines)][2] .= ($c[2] === 'CONT' ? "\n" : '') . ($c[3] ?? '');
+                }
             } elseif (preg_match('/^(\d) (\S+)(?: (.*))?$/', $line, $m) === 1) {
                 $lines[] = [(int) $m[1], $m[2], $m[3] ?? ''];
             }

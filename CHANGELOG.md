@@ -1,11 +1,40 @@
 # Changelog
 
 ## Unreleased
-**Level n – `POST MediaRotate`:** turns the image of a media object by 90°, 180° or 270° clockwise – for a photo taken the
+**Level 69 – `POST MediaRotate`:** turns the image of a media object by 90°, 180° or 270° clockwise – for a photo taken the
 wrong way round. GEDCOM has no rotation, so the turned image is saved under a new file name and the media object points
 to it; the crop of every link to it turns along, so each marked frame stays on the same face. Both go through pending
-changes: rejected, the old image and its frames stay. A JPEG keeps its EXIF data, with the orientation set upright. Nothing
+changes: rejected, the old image and its frames stay (the turned file is then left for “unused media files”, as the
+old one is when accepted). A JPEG keeps its EXIF data, with the orientation set upright. Nothing
 is turned while a link with a crop can't be changed by the user.
+
+## 1.49.0 – 2026-12-28
+**Level 68 – what a source records.**
+A field. `GET Source` has `data`: the section `1 DATA` of the source record – per `2 EVEN` line the kinds of events
+(`types`, tag and label), the period (`date`) and the place (`place`), the responsible agency (`agency`) and the notes
+under `DATA` (`notes`, read only). For a parish register: which entries, which years, which parish, which office.
+Until now the section was kept when a source was saved, but not shown.
+Writing. `POST Source` takes the same field: `events` replaces the `EVEN` lines, `agency` the `AGNC` line; what is not
+sent stays, and `1 DATA` goes when nothing is left under it. Notes and unknown lines under `DATA` are kept, and so are
+the lines under a place (`_GOV`, `_LOC` …) as long as that place is still in the list.
+
+## 1.48.0 – 2026-12-27
+**Level 67 – media objects on an event.**
+A field. Every event of an individual or a family has `media`: the media objects linked to the event itself
+(`2 OBJE @M1@` under `1 BIRT`, `1 MARR` …), as other programs write them and webtrees shows them at the event. Until now
+only the media objects of the record and of a citation came out. One entry per file, built like the media of a
+citation; what the viewer may not see is left out.
+Writing. `POST Media` with `factId` puts an uploaded file or an existing media object (`media`) on that event instead
+of the record, `POST UnlinkMedia` with `factId` removes it there. Both answer the new `factId` of the event. Changing
+an event with `POST Fact` keeps its media objects, as before.
+Tested with webtrees 2.2.8 (SQLite and MariaDB); 2.2.8 or later is recommended, it closes security issues in webtrees.
+
+## 1.47.1 – 2026-12-26
+**Fixes, no new level.**
+Fact details: a continuation line directly under a fact (`1 NOTE text` followed by `2 CONT …`) belongs to the value, which
+already contains it, and no longer comes back as a separate detail labelled `INDI:NOTE:CONT`.
+Associates: a RELA written by other programs with spaces, hyphens or capitals (`Registry officer`, `CIVIL-REGISTRAR`) is
+matched to the webtrees value and gets its translated label and role, as webtrees does for `registry_officer`.
 
 ## 1.47.0 – 2026-12-15
 **Level 66 – shared notes can be written, sources and repositories merged, a record replaced as GEDCOM text.**
