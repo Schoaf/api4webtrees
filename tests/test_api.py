@@ -2919,6 +2919,13 @@ class Schreiben(unittest.TestCase):
             # ... und die Seite von webtrees entfaellt, weil der Betreiber seine Datenschutzerklaerung nennt
             self.assertEqual(1, len(seiten()))
 
+            # Unsichtbare Zeichen am Rand (geschuetztes Leerzeichen, BOM, Zeilentrenner - aus einer Textverarbeitung
+            # kopiert) fallen weg; mitten in der Adresse machen sie sie ungueltig
+            self._rechtsseiten_speichern("\ufeffhttps://verein.example/recht/\u00a0", "https://verein.example/recht/\u2028")
+            self.assertEqual(["https://verein.example/recht/"], [e["url"] for e in seiten()])
+            self.assertIn("wurde nicht übernommen", self._rechtsseiten_speichern("https://verein.example/re\u3000cht/", "https://verein.example/recht/"))
+            self.assertEqual("https://verein.example/recht/", seiten()[0]["url"])
+
             # Keine vollstaendige http(s)-Adresse: nicht uebernommen, der alte Wert bleibt
             for falsch in ("javascript:alert(1)", "impressum.html", "ftp://verein.example/impressum", "https://"):
                 formular = self._rechtsseiten_speichern(falsch, "https://verein.example/recht/")

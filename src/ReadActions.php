@@ -974,9 +974,12 @@ trait ReadActions
      */
     private static function legalUrl(string $url): string
     {
-        $url = trim($url);
+        // Auch Leer- und Steuerzeichen jenseits von ASCII (geschuetztes Leerzeichen, BOM, Zeilentrenner ...): aus einer
+        // Textverarbeitung kopiert haengen sie unsichtbar an der Adresse, und der Link fuehrte ins Leere. Mit /u ist
+        // ungueltiges UTF-8 kein Treffer, sondern false - auch das gilt als ungueltig.
+        $url = preg_replace('/^[\s\p{Z}\p{C}]+|[\s\p{Z}\p{C}]+$/u', '', $url);
 
-        if ($url === '' || strlen($url) > 2000 || preg_match('/[\s\x00-\x1f\x7f"<>]/', $url) === 1) {
+        if (!is_string($url) || $url === '' || strlen($url) > 2000 || preg_match('/[\s\p{Z}\p{C}"<>]/u', $url) !== 0) {
             return '';
         }
 
