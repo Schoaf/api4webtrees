@@ -1236,7 +1236,9 @@ trait ReadActions
 
         if (
             !in_array($view, ['day', 'month', 'year'], true) || !in_array($of, ['', 'living', 'recent'], true) || !in_array($sex, ['', 'M', 'F'], true)
-            || $year < 1 || $year > 9999 || $month < 1 || $month > 12 || $day < 1 || $day > $calendar->daysInMonth($year, $month)
+            || $year < 1 || $year > 9999 || $month < 1 || $month > 12
+            // Der Tag zaehlt nur in der Tagesansicht: ohne Angabe ist er der heutige, und am 31. gaebe es sonst keinen April
+            || ($view === 'day' && ($day < 1 || $day > $calendar->daysInMonth($year, $month)))
         ) {
             return $this->error(400, 'invalid-value');
         }

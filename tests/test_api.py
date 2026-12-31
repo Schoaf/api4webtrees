@@ -1440,6 +1440,11 @@ class StufeDreissig(unittest.TestCase):
         # nur Lebende: I3 (geboren 12 APR 1990) lebt, I1 nicht
         april = s.get("Calendar", "testbaum", view="month", year=2026, month=4, of="living").json
         self.assertIn((12, "I3", "BIRT", 36), kurz(april))
+        # Der Tag zaehlt nur in der Tagesansicht: ein Monat oder Jahr geht auch, wenn der Tag (ohne Angabe: der heutige)
+        # in diesem Monat fehlt - am 31. liess sich sonst kein April abrufen
+        self.assertEqual(kurz(april), kurz(s.get("Calendar", "testbaum", view="month", year=2026, month=4, day=31, of="living").json))
+        self.assertEqual(200, s.get("Calendar", "testbaum", view="year", year=1800, month=2, day=31).status)
+        self.assertEqual("invalid-value", s.get("Calendar", "testbaum", view="day", year=2026, month=4, day=31).json["error"])
         self.assertEqual([], s.get("Calendar", "testbaum", view="month", year=2026, month=3, of="living", events="BIRT CHR").json["data"])
         self.assertNotIn("I1", [e["xref"] for e in s.get("Calendar", "testbaum", view="month", year=2026, month=3, sex="F").json["data"]])
         # Besucher sehen die lebende Person nicht
