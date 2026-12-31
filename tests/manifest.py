@@ -750,8 +750,8 @@ FELDER = {
          "`url` (complete `http(s)` address, possibly outside webtrees – open it in the browser). Three sources, in this "
          "order: the addresses the administrator entered in the settings of this module; what enabled modules report "
          "through a public method `legalLinks()` (format and rules of hartenthaler/hh_legal_notice#177; a module that "
-         "throws and single invalid entries are skipped); webtrees' own privacy policy when that module is available to "
-         "visitors in a public tree – the address is opened in a browser that is not signed in, so it is the same for "
+         "throws and single invalid entries are skipped); webtrees' own privacy policy when neither of the first two names "
+         "a page of type `privacy` and that module is available to visitors in a public tree – the address is opened in a browser that is not signed in, so it is the same for "
          "every user and missing when all trees are private. The same address appears once. Empty when the website "
          "offers none."),
         ("trees[].updated", 51, "When the tree was last changed (ISO 8601; from the header the day only), like “last "

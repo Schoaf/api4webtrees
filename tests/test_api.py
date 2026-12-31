@@ -2898,17 +2898,21 @@ class Schreiben(unittest.TestCase):
             alle = seiten()
             self.assertEqual([(["imprint"], "Impressum", "https://verein.example/impressum/"),
                               (["privacy"], "Datenschutzerklärung", "https://verein.example/datenschutz/")],
-                             [(e["types"], e["title"], e["url"]) for e in alle[:2]])
-            self.assertEqual(kern, alle[2:])
+                             [(e["types"], e["title"], e["url"]) for e in alle])
+            # Nur ein Impressum eingetragen: die Datenschutzseite von webtrees bleibt dahinter
+            self._rechtsseiten_speichern("https://verein.example/impressum/", "")
+            self.assertEqual([seiten()[0]] + kern, seiten())
+            self.assertEqual("https://verein.example/impressum/", seiten()[0]["url"])
             self.assertEqual("Legal notice", U.sitzung().get("Info", lang="en-GB").json["legalLinks"][0]["title"])
             # Angemeldet dasselbe
-            self.assertEqual(alle, seiten(U.sitzung("mitglied")))
+            self.assertEqual(seiten(), seiten(U.sitzung("mitglied")))
 
             # Eine Seite fuer beides: ein Eintrag mit beiden Arten
             self._rechtsseiten_speichern("https://verein.example/recht/", "https://verein.example/recht/")
             self.assertEqual((["imprint", "privacy"], "Impressum und Datenschutzerklärung", "https://verein.example/recht/"),
                              tuple(seiten()[0][k] for k in ("types", "title", "url")))
-            self.assertEqual(2, len(seiten()))
+            # ... und die Seite von webtrees entfaellt, weil der Betreiber seine Datenschutzerklaerung nennt
+            self.assertEqual(1, len(seiten()))
 
             # Keine vollstaendige http(s)-Adresse: nicht uebernommen, der alte Wert bleibt
             for falsch in ("javascript:alert(1)", "impressum.html", "ftp://verein.example/impressum", "https://"):
@@ -2917,10 +2921,11 @@ class Schreiben(unittest.TestCase):
                 self.assertEqual("https://verein.example/recht/", seiten()[0]["url"])
 
             # Die Datenschutzseite von webtrees abgeschaltet: sie fehlt, das Eingetragene bleibt
+            self._rechtsseiten_speichern("https://verein.example/impressum/", "")
             umgebung.sql("INSERT INTO wt_module (module_name, status) VALUES ('privacy-policy', 'disabled') "
                          "ON CONFLICT (module_name) DO UPDATE SET status = 'disabled'")
             try:
-                self.assertEqual(["https://verein.example/recht/"], [e["url"] for e in seiten()])
+                self.assertEqual(["https://verein.example/impressum/"], [e["url"] for e in seiten()])
             finally:
                 umgebung.sql("UPDATE wt_module SET status = 'enabled' WHERE module_name = 'privacy-policy'")
         finally:
@@ -2983,8 +2988,8 @@ class Schreiben(unittest.TestCase):
             neu = [e for e in info.json["legalLinks"] if e not in vorher]
             self.assertEqual([{"types": ["imprint", "privacy"], "title": "Impressum & Datenschutz <Verein>", "url": "https://modul.example/recht"},
                               {"types": ["terms", "unbekannt"], "title": "Nutzungsbedingungen", "url": "http://modul.example/agb"}], neu)
-            # Die Seite von webtrees bleibt dabei, hinter den Modulen
-            self.assertEqual(vorher, info.json["legalLinks"][len(neu):])
+            # Ein Modul nennt eine Datenschutzerklaerung: die Seite von webtrees entfaellt
+            self.assertEqual(neu, info.json["legalLinks"])
             # Die Module sind geladen: sie zaehlen zu den verfuegbaren
             module = next(b for b in U.sitzung("mitglied").info()["trees"] if b["name"] == "testbaum")["availableModules"]
             self.assertTrue({"_legalmelder_", "_legalwurf_", "_legalfalsch_"} <= set(module))

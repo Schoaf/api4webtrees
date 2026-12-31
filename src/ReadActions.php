@@ -939,7 +939,10 @@ trait ReadActions
             }
         }
 
-        $core = $module_service->findByName('privacy-policy');
+        // Die Seite von webtrees nur, solange niemand eine Datenschutzerklaerung nennt: wer eine eigene eintraegt oder
+        // ueber ein Modul liefert, saehe in den Apps sonst immer zwei Eintraege dafuer.
+        $named = array_filter($links, static fn (array $link): bool => in_array('privacy', $link['types'], true)) !== [];
+        $core  = $named ? null : $module_service->findByName('privacy-policy');
 
         if ($core instanceof ModuleFooterInterface) {
             foreach (Registry::container()->get(TreeService::class)->all() as $tree) {

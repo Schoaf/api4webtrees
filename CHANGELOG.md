@@ -3,7 +3,8 @@
 ## Unreleased
 **Fix – `legalLinks`:** a signed-in app could be given webtrees' privacy policy with a private tree in its address; the
 browser that opens it is not signed in and only got the sign-in page. The address now always uses a public tree, and
-the entry is left out when all trees are private.
+the entry is left out when all trees are private. It is also left out as soon as the administrator or a module names a
+privacy policy – an app showed two entries for it otherwise.
 
 ## 1.50.0 – 2026-12-30
 **Level 70 – legal pages of the website.**

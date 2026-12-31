@@ -94,8 +94,9 @@ bleibt erreichbar (die Einstellungen verlinken sie je Stammbaum), wer die Apps n
 **Impressum und Datenschutzerklärung:** In einer App gibt es die Fußzeile der Website nicht, ihre rechtlichen Seiten
 sind von dort also nicht erreichbar. Zwei freiwillige Felder nehmen die Adressen von Impressum und
 Datenschutzerklärung auf – die Seiten dürfen auch außerhalb von webtrees liegen, etwa auf der Website des Vereins. Die
-Schnittstelle gibt sie an die Apps weiter (`Info.legalLinks`, Stufe 70), zusammen mit der Datenschutzseite von webtrees
-und den Seiten von Modulen, die ihre über `legalLinks()` melden (Vertrag: hartenthaler/hh_legal_notice#177). Ob und wo
+Schnittstelle gibt sie an die Apps weiter (`Info.legalLinks`, Stufe 70), zusammen mit den Seiten von Modulen, die
+ihre über `legalLinks()` melden (Vertrag: hartenthaler/hh_legal_notice#177), und – solange niemand eine
+Datenschutzerklärung nennt – der Datenschutzseite von webtrees. Ob und wo
 eine App sie zeigt, entscheidet die App.
 
 ![Einstellungsseite: App installieren, Stammbäume für die App, Apps, Status](docs/einstellungen.png)
