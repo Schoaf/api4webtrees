@@ -483,17 +483,43 @@ trait AppPages
         try {
             // 5 Pixel je Modul (Kaestchen); tc-lib-barcode versteht negative Masse als Modulgroesse statt Gesamtgroesse.
             if (class_exists('TCPDF2DBarcode')) {
-                return (new \TCPDF2DBarcode($data, 'QRCODE,M'))->getBarcodeSVGcode(5, 5, 'black');
+                return self::scalableSvg((new \TCPDF2DBarcode($data, 'QRCODE,M'))->getBarcodeSVGcode(5, 5, 'black'));
             }
 
             if (class_exists('Com\\Tecnick\\Barcode\\Barcode')) {
-                return (new \Com\Tecnick\Barcode\Barcode())->getBarcodeObj('QRCODE,M', $data, -5, -5, 'black')->getSvgCode();
+                return self::scalableSvg((new \Com\Tecnick\Barcode\Barcode())->getBarcodeObj('QRCODE,M', $data, -5, -5, 'black')->getSvgCode());
             }
         } catch (Throwable) {
             // dann eben ohne Bild
         }
 
         return '';
+    }
+
+    /**
+     * Das SVG fuellt die Breite seines Kastens, statt feste Pixel zu haben: Ein langer Inhalt ergibt mehr Module, und
+     * bei 5 Pixeln je Modul ragte der Code ueber den weissen Hintergrund hinaus - im Dunkelmodus nicht mehr lesbar.
+     */
+    private static function scalableSvg(string $svg): string
+    {
+        // Ohne XML-Kopf und DOCTYPE, die mitten in HTML nichts zu suchen haben.
+        $svg = (string) preg_replace('/^.*?(?=<svg\b)/s', '', $svg);
+
+        if (preg_match('/<svg\b[^>]*>/', $svg, $tag) !== 1
+            || preg_match('/\swidth="([\d.]+)"/', $tag[0], $width) !== 1
+            || preg_match('/\sheight="([\d.]+)"/', $tag[0], $height) !== 1) {
+            return $svg;
+        }
+
+        $new = (string) preg_replace('/\s(?:width|height)="[\d.]+"/', '', $tag[0]);
+
+        if (!str_contains($new, 'viewBox=')) {
+            $new = substr($new, 0, -1) . ' viewBox="0 0 ' . $width[1] . ' ' . $height[1] . '">';
+        }
+
+        $new = substr($new, 0, -1) . ' style="display: block; width: 100%; height: auto;">';
+
+        return substr_replace($svg, $new, strpos($svg, $tag[0]), strlen($tag[0]));
     }
 
     /**

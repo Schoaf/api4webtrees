@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+**Fix – page "App":** a QR code with a long address (the connect code) was wider than its white box and ran into the
+page background – unreadable in a dark theme. The codes now scale to the width of their box.
+
 **Fix – `legalLinks`:** an address with an invisible character beyond ASCII (no-break space, byte order mark, line
 separator – typically copied from a word processor) was accepted and led nowhere. Such characters are now removed at
 the ends and make the address invalid inside it. Found by the family4webtrees side.

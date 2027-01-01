@@ -3274,6 +3274,14 @@ class Schreiben(unittest.TestCase):
         windows = seite("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         self.assertLess(windows.index("wtWin"), windows.index("wtAnd"))
         self.assertIn("wtwin://connect?", windows)
+        # QR-Codes passen in ihren weissen Kasten: skalierbar (viewBox, volle Breite) statt fester Pixel, ohne XML-Kopf
+        svgs = re.findall(r"<svg\b[^>]*>", windows)
+        self.assertTrue(svgs, "Am PC zeigt die Seite QR-Codes")
+        for svg in svgs:
+            self.assertIn("viewBox=", svg)
+            self.assertIn("width: 100%", svg)
+            self.assertNotRegex(svg, r'\swidth="')
+        self.assertNotIn("<?xml", windows)
 
         # iPhone: die App aus der Liste fuer iOS steht oben, mit Store-Badge und Koppel-Link, kein Browser-Hinweis
         iphone = seite("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")
